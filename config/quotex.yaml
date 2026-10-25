@@ -1,0 +1,66 @@
+account_mode: demo  # demo | real (real requires owner authorization)
+integration: playwright  # playwright | unofficial_api
+dry_run: true  # log signals without placing trades until ready
+
+# Quotex web base URL (update if regional domain differs)
+base_url: https://qxbroker.com/en/sign-in
+
+assets:
+  - EURUSD
+  - GBPUSD
+
+timeframe: 1m
+expiry: 1m  # 1m | 2m | 5m
+
+stake:
+  mode: fixed  # fixed | percent
+  fixed_amount: 2.0
+  percent_of_balance: 1.0
+
+payout_filter:
+  enabled: true
+  min_payout_percent: 80
+
+strategy:
+  rsi_period: 14
+  rsi_oversold: 30
+  rsi_overbought: 70
+  rsi_lookback_bars: 12
+  bollinger_lookback_bars: 12
+  ema_fast: 9
+  ema_slow: 21
+  bollinger_filter: true
+  bollinger_period: 20
+  bollinger_std: 2.0
+  candle_pattern_filter: false
+
+risk:
+  martingale_enabled: false
+  martingale_max_steps: 3
+  martingale_multiplier: 2.0
+  daily_loss_limit_usd: 20.0
+  daily_trade_limit: 30
+  consecutive_loss_stop: 3
+
+session:
+  auto_reconnect: true
+  max_reconnect_attempts: 5
+  headless: false  # set true on VPS after first successful login
+  slow_mo_ms: 100
+  navigation_timeout_ms: 60000
+
+# UI selectors — may need retuning if Quotex updates their DOM
+selectors:
+  email_input: 'input[type="email"], input[name="email"]'
+  password_input: 'input[type="password"]'
+  login_button: 'button[type="submit"]'
+  demo_switch: 'text=Demo'
+  asset_search: 'input[placeholder*="Search"], input[type="search"]'
+  call_button: 'text=Up'
+  put_button: 'text=Down'
+  amount_input: 'input[type="number"], .section-deal__investment input'
+  payout_label: '.section-deal__profit, .payout'
+
+loop:
+  poll_seconds: 15
+  min_candles: 60

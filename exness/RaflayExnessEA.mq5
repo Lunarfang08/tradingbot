@@ -1,0 +1,124 @@
+//+------------------------------------------------------------------+
+//| RaflayExnessEA.mq5                                               |
+//| Exness / MT5 EA — RSI + EMA strategy (mirrors docs/STRATEGY.md)  |
+//+------------------------------------------------------------------+
+#property copyright "RAFLAY / DELOVINA"
+#property version   "1.00"
+#property strict
+
+#include "Indicators.mqh"
+#include "Risk.mqh"
+#include "Filters.mqh"
+#include "Notify.mqh"
+
+input long   MagicNumber           = 26042201;
+input string SymbolList            = "EURUSD,GBPUSD,USDJPY";
+input int    RiskPercentX100       = 100;   // 1.00%  (value / 100)
+input double SL_ATR_Mult           = 1.5;
+input double TP_RR                 = 2.0;
+input bool   TrailingEnabled       = false;
+input double TrailingATR_Mult      = 1.0;
+input int    MaxSpreadPoints       = 25;
+input bool   NewsFilterEnabled     = true;
+input int    NewsPauseMinutes      = 30;
+input bool   SessionFilterEnabled  = true;
+input int    SessionStartHour      = 7;
+input int    SessionEndHour        = 21;
+input int    MaxOpenTrades         = 3;
+input double DailyLossPercent      = 5.0;
+input double MaxDrawdownPercent    = 15.0;
+input int    MaxConsecutiveLosses  = 5;
+input bool   CloseOnOpposite       = true;
+input bool   TelegramEnabled       = true;
+input string TelegramBotToken      = "";
+input string TelegramChatId        = "";
+input int    RSI_Period            = 14;
+input int    EMA_Fast              = 9;
+input int    EMA_Slow              = 21;
+input bool   BollingerFilter       = true;
+input int    BB_Period             = 20;
+input double BB_Std                = 2.0;
+
+datetime g_last_bar_time = 0;
+
+int OnInit()
+{
+   Print("RaflayExnessEA init Magic=", MagicNumber);
+   if(TelegramEnabled)
+      Notify_Configure(TelegramBotToken, TelegramChatId);
+   return(INIT_SUCCEEDED);
+}
+
+void OnDeinit(const int reason)
+{
+   Print("RaflayExnessEA deinit reason=", reason);
+}
+
+void OnTick()
+{
+   datetime bar_time = iTime(_Symbol, PERIOD_M15, 0);
+   if(bar_time == g_last_bar_time)
+      return; // new bar only
+   // Work on closed bar (index 1)
+   g_last_bar_time = bar_time;
+
+   if(SessionFilterEnabled && !Filters_InSession(SessionStartHour, SessionEndHour))
+      return;
+   if(Filters_SpreadTooWide(_Symbol, MaxSpreadPoints))
+      return;
+   if(NewsFilterEnabled && Filters_NewsPause(NewsPauseMinutes))
+      return;
+   if(!Risk_AllowNewTrade(MagicNumber, MaxOpenTrades, DailyLossPercent, MaxDrawdownPercent, MaxConsecutiveLosses))
+      return;
+
+   int signal = Indicators_Signal(PERIOD_M15, RSI_Period, EMA_Fast, EMA_Slow, BollingerFilter, BB_Period, BB_Std);
+   // 1 = buy, -1 = sell, 0 = flat
+   if(signal == 0)
+      return;
+
+   if(CloseOnOpposite)
+      Risk_CloseOpposite(MagicNumber, signal);
+
+   double atr = Indicators_ATR(PERIOD_M15, 14, 1);
+   double point = SymbolInfoDouble(_Symbol, SYMBOL_POINT);
+   double sl_dist = MathMax(atr * SL_ATR_Mult, 30 * point);
+   double tp_dist = sl_dist * TP_RR;
+   double lot = Risk_LotFromPercent(RiskPercentX100 / 100.0, sl_dist);
+   if(lot <= 0)
+      return;
+
+   double price = (signal > 0) ? SymbolInfoDouble(_Symbol, SYMBOL_ASK) : SymbolInfoDouble(_Symbol, SYMBOL_BID);
+   double sl = (signal > 0) ? price - sl_dist : price + sl_dist;
+   double tp = (signal > 0) ? price + tp_dist : price - tp_dist;
+
+   MqlTradeRequest req;
+   MqlTradeResult  res;
+   ZeroMemory(req);
+   ZeroMemory(res);
+   req.action   = TRADE_ACTION_DEAL;
+   req.symbol   = _Symbol;
+   req.volume   = lot;
+   req.type     = (signal > 0) ? ORDER_TYPE_BUY : ORDER_TYPE_SELL;
+   req.price    = price;
+   req.sl       = sl;
+   req.tp       = tp;
+   req.deviation = 20;
+   req.magic    = MagicNumber;
+   req.comment  = "RaflayExnessEA";
+   if(!OrderSend(req, res))
+   {
+      Print("OrderSend failed ", GetLastError());
+      if(TelegramEnabled)
+         Notify_Send(StringFormat("Exness order failed err=%d", GetLastError()));
+      return;
+   }
+   if(TelegramEnabled)
+      Notify_Send(StringFormat("Exness ENTRY %s %s lot=%.2f SL=%.5f TP=%.5f",
+                               _Symbol, (signal > 0 ? "BUY" : "SELL"), lot, sl, tp));
+}
+
+void OnTimer()
+{
+   if(TrailingEnabled)
+      Risk_TrailOpen(MagicNumber, TrailingATR_Mult);
+}

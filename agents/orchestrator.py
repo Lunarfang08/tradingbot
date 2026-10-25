@@ -1,0 +1,622 @@
+"""Sentinel Desk orchestrator — run multi-agent loop for Quotex demo or Binance testnet."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from agents.confidence_gate import ConfidenceGate  # noqa: E402
+from agents.executor_agent import ExecutorAgent  # noqa: E402
+from agents.learner import Learner  # noqa: E402
+from agents.llm_oracle import LLMOracle  # noqa: E402
+from agents.market_sentinel import MarketSentinel  # noqa: E402
+from agents.risk_warden import RiskWarden  # noqa: E402
+from agents.signal_council import SignalCouncil  # noqa: E402
+from agents.trade_watcher import TradeWatcher  # noqa: E402
+from agents.types import Side  # noqa: E402
+from shared.config_loader import load_binance, load_env, load_quotex, load_shared, load_yaml  # noqa: E402
+from shared.event_log import emit  # noqa: E402
+from shared.ledger import Ledger  # noqa: E402
+from shared.logging_utils import setup_logging  # noqa: E402
+from shared.runtime_status import write_status  # noqa: E402
+from shared.safety import assert_demo_only  # noqa: E402
+from shared.telegram_notify import TelegramNotifier  # noqa: E402
+
+logger = logging.getLogger("agents.orchestrator")
+
+
+def _load_weights() -> dict[str, Any]:
+    path = ROOT / "config" / "weights.yaml"
+    if not path.exists():
+        return {}
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def _notify() -> TelegramNotifier:
+    shared = load_shared()
+    tg = shared.get("telegram", {})
+    return TelegramNotifier(
+        os.getenv("TELEGRAM_BOT_TOKEN"),
+        os.getenv("TELEGRAM_CHAT_ID"),
+        enabled=bool(tg.get("enabled", True)),
+    )
+
+
+def _resample_ohlcv(df: pd.DataFrame, rule: str) -> pd.DataFrame:
+    if df is None or df.empty:
+        return df
+    ohlc = df.resample(rule).agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    ).dropna()
+    return ohlc
+
+
+class Desk:
+    def __init__(self, platform: str, *, dry_run: bool = True, replay_csv: str | None = None):
+        self.platform = platform
+        self.dry_run = dry_run
+        self.replay_csv = replay_csv
+        self.shared = load_shared()
+        self.agents_cfg = load_yaml("config/agents.yaml")
+        self.weights = _load_weights()
+        self.ledger = Ledger()
+        self.notify = _notify()
+
+        min_conf = float(self.weights.get("min_confidence") or self.agents_cfg.get("min_confidence", 0.80))
+        voter_weights = self.weights.get("voters")
+
+        if platform == "quotex":
+            self.platform_cfg = load_quotex()
+            assert_demo_only(self.shared, self.platform_cfg, "quotex")
+            strategy = self.platform_cfg.get("strategy", {})
+            self.assets = self.agents_cfg.get("platforms", {}).get("quotex", {}).get("assets") or self.platform_cfg.get(
+                "assets", ["EURUSD"]
+            )
+            desk_plat = self.agents_cfg.get("platforms", {}).get("quotex", {})
+        else:
+            self.platform_cfg = load_binance()
+            assert_demo_only(self.shared, self.platform_cfg, "binance")
+            strategy = self.platform_cfg.get("strategy", {})
+            self.assets = self.agents_cfg.get("platforms", {}).get("binance", {}).get("pairs") or self.platform_cfg.get(
+                "pairs", ["BTC/USDT"]
+            )
+            desk_plat = {
+                **(self.agents_cfg.get("platforms", {}).get("binance", {}) or {}),
+                "exits": self.platform_cfg.get("exits", {}),
+                "hold_minutes": int(self.agents_cfg.get("platforms", {}).get("binance", {}).get("hold_minutes", 45)),
+            }
+
+        self.market = MarketSentinel(self.agents_cfg)
+        self.council = SignalCouncil(self.agents_cfg, strategy, weights=voter_weights)
+        self.risk = RiskWarden(self.agents_cfg, self.shared, dry_run=dry_run)
+        if replay_csv:
+            # Replay is not wall-clock synced — don't block on candle edges
+            self.risk.edge_block = 0
+            self.risk.base_cooldown = 0
+            self.risk.cooldown = 0
+            # Walking replay needs many ticks to fill Stage B (100+) — don't stall at 30
+            replay_limit = int(
+                self.agents_cfg.get("risk", {}).get("replay_daily_trade_limit")
+                or self.agents_cfg.get("risk", {}).get("daily_trade_limit", 500)
+            )
+            self.risk.rm.risk_cfg["daily_trade_limit"] = replay_limit
+            # Shorter careful pause so walking replay still shows recovery
+            self.risk.careful.pause_seconds_after_loss = float(
+                self.agents_cfg.get("careful", {}).get("replay_pause_seconds_after_loss", 0)
+            )
+            logger.info("Replay risk: daily_trade_limit=%s (demo collection)", replay_limit)
+        self.oracle = LLMOracle(self.agents_cfg.get("llm", {}))
+        # Disable LLM on replay unless key present (abstain is fine either way)
+        self.base_min_confidence = min_conf
+        self.gate = ConfidenceGate(min_conf)
+        self.learner = Learner(self.agents_cfg, self.ledger)
+        self.quotex_session = None
+        self.quotex_feed = None
+        self.binance_exchange = None
+        self.binance_feed = None
+        self._store = None
+        self._seen: set[str] = set()
+        self._replay_full: dict[str, pd.DataFrame] = {}
+        self._replay_cursor: int = 80
+        self._replay_step: int = int(self.agents_cfg.get("replay_step_bars", 1))
+
+        qx_exec = None
+        if platform == "quotex" and not replay_csv:
+            # Optional browser — only if not dry skip; for dry+replay we skip browser
+            pass
+
+        self.executor = ExecutorAgent(
+            platform,
+            dry_run=dry_run,
+            quotex_executor=qx_exec,
+            binance_exchange=None,
+            platform_cfg=desk_plat,
+        )
+        self.watcher = TradeWatcher(self.ledger, platform, on_settled=self._on_settled)
+
+    def _ensure_binance(self) -> None:
+        if self.platform != "binance" or self.binance_exchange is not None:
+            return
+        from binance.exchange import make_exchange
+        from binance.feed import BinanceFeed
+
+        self.binance_exchange = make_exchange(self.platform_cfg)
+        self.binance_feed = BinanceFeed(self.binance_exchange)
+        self.executor.binance_exchange = self.binance_exchange
+        self.watcher.binance_exchange = self.binance_exchange
+
+    def _ensure_quotex_browser(self) -> None:
+        if self.platform != "quotex" or self.replay_csv or self.quotex_session is not None:
+            return
+        if self.dry_run and os.getenv("QUOTEX_FORCE_BROWSER", "").lower() not in {"1", "true"}:
+            # Replay/CSV path preferred for dry demo without browser
+            return
+        from quotex.browser_session import QuotexSession, credentials_from_env
+        from quotex.executor import QuotexExecutor
+        from quotex.feed import QuotexFeed
+        from quotex.market_data import CandleStore
+
+        email, password = credentials_from_env()
+        self._store = CandleStore()
+        self.quotex_session = QuotexSession(self.platform_cfg, email, password)
+        page = self.quotex_session.start()
+        self.quotex_feed = QuotexFeed(page, store=self._store)
+        self.quotex_feed.attach()
+        self.executor.quotex_executor = QuotexExecutor(page, self.platform_cfg)
+        self.watcher.quotex_feed = self.quotex_feed
+
+    def _load_replay(self) -> dict[str, pd.DataFrame]:
+        from quotex.market_data import CandleStore
+
+        store = CandleStore()
+        path = self.replay_csv
+        asset = self.assets[0]
+        # For binance pairs use first symbol sanitized
+        name = asset.replace("/", "") if self.platform == "binance" else asset
+        store.load_csv(name if self.platform == "quotex" else asset.replace("/", ""), path)
+        # Also store under original asset key
+        key = name if self.platform == "quotex" else asset.replace("/", "")
+        df = store.get(key, min_bars=10)
+        if df is None:
+            # try asset as-is
+            store.load_csv(asset, path)
+            df = store.get(asset, min_bars=10)
+            key = asset
+        out = {}
+        if df is not None:
+            out[asset] = df
+            out[name] = df
+            out[key] = df
+            # Keep full history for walking cursor (live-feel replay)
+            self._replay_full[asset] = df.copy()
+            self._replay_full[key] = df.copy()
+            self._replay_cursor = max(80, min(120, len(df) // 5))
+            # Only loop assets that actually have replay candles
+            self.assets = [a for a in self.assets if a in self._replay_full or a.replace("/", "") in self._replay_full]
+            if not self.assets:
+                self.assets = [asset]
+        self._store = store
+        self._sync_replay_window()
+        return out
+
+    def _sync_replay_window(self) -> None:
+        """Push only bars[:cursor] into CandleStore so each loop sees 'new' data."""
+        if self._store is None:
+            return
+        for key, full in self._replay_full.items():
+            end = min(self._replay_cursor, len(full))
+            if end < 60:
+                continue
+            self._store.update(key, full.iloc[:end])
+
+    def _advance_replay(self) -> None:
+        if not self._replay_full:
+            return
+        max_len = max(len(df) for df in self._replay_full.values())
+        self._replay_cursor = min(max_len, self._replay_cursor + self._replay_step)
+        if self._replay_cursor >= max_len:
+            # Loop the demo tape so the dashboard keeps updating
+            self._replay_cursor = 80
+            self._seen.clear()
+            emit("replay", "replay_loop_restart", platform=self.platform, cursor=self._replay_cursor)
+        self._sync_replay_window()
+
+    def _on_settled(self, pnl: float, result: str = "") -> None:
+        """Risk bookkeeping + careful mode + online learner after every settled trade."""
+        result_s = (result or ("win" if pnl > 0 else "loss" if pnl < 0 else "invalid")).lower()
+        if result_s not in {"win", "loss"}:
+            return
+        won = result_s == "win"
+        risk_info = self.risk.on_trade_result(won=won, pnl=pnl)
+        learn_info = self.learner.on_settled(self.platform, won=won, pnl=pnl)
+        if learn_info.get("updated"):
+            self._reload_learned_weights()
+        # Keep gate threshold = learned base + careful boost after mistakes
+        self.gate.min_confidence = self.risk.effective_min_confidence(self.base_min_confidence)
+        emit(
+            "learn",
+            f"settled {result_s} pnl={pnl:.2f} careful={risk_info.get('careful')} learn={learn_info.get('notes') or learn_info.get('reason')}",
+            platform=self.platform,
+            result=result_s,
+            pnl=pnl,
+            careful=risk_info.get("careful"),
+            learner_updated=bool(learn_info.get("updated")),
+            min_confidence=self.gate.min_confidence,
+        )
+        logger.info(
+            "Post-trade learn: %s pnl=%.2f stake_mult=%.2f min_conf=%.2f (+careful) updated=%s",
+            result_s,
+            pnl,
+            self.risk.stake_multiplier(),
+            self.gate.min_confidence,
+            learn_info.get("updated"),
+        )
+
+    def _reload_learned_weights(self) -> None:
+        self.weights = _load_weights()
+        if self.weights.get("min_confidence") is not None:
+            self.base_min_confidence = float(self.weights["min_confidence"])
+        voters = self.weights.get("voters")
+        if isinstance(voters, dict) and voters:
+            total = sum(float(v) for v in voters.values()) or 1.0
+            self.council.weights = {k: float(v) / total for k, v in voters.items()}
+        self.gate.min_confidence = self.risk.effective_min_confidence(self.base_min_confidence)
+        logger.info(
+            "Reloaded weights v%s min_conf_base=%.2f voters=%s",
+            self.weights.get("version"),
+            self.base_min_confidence,
+            self.council.weights,
+        )
+
+    def _candles(self, asset: str) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
+        if self.replay_csv and self._store is not None:
+            key = asset if self.platform == "quotex" else asset.replace("/", "")
+            df = self._store.get(key, min_bars=60)
+            if df is None:
+                df = self._store.get(asset, min_bars=60)
+            if df is None:
+                return None, None
+            higher = _resample_ohlcv(df, "5min")
+            return df, higher
+
+        if self.platform == "binance":
+            self._ensure_binance()
+            assert self.binance_feed is not None
+            df = self.binance_feed.get_ohlcv(asset, self.platform_cfg.get("timeframe", "15m"), limit=200)
+            higher = self.binance_feed.get_ohlcv(asset, "1h", limit=200)
+            return df, higher
+
+        # Quotex live store
+        if self._store is not None:
+            df = self._store.get(asset, min_bars=60)
+            if df is not None:
+                return df, _resample_ohlcv(df, "5min")
+        return None, None
+
+    def step_asset(self, asset: str) -> dict[str, Any]:
+        df, higher = self._candles(asset)
+        if df is None or len(df) < 60:
+            return {"asset": asset, "status": "waiting_candles"}
+
+        payout = None
+        if self.platform == "quotex" and self.quotex_feed is None:
+            payout = 85.0  # assume filter pass on replay/dry
+
+        market = self.market.evaluate(asset, df.iloc[:-1], payout_percent=payout)
+        binary = self.platform == "quotex"
+        council = self.council.evaluate(df, df_higher=higher, binary=binary)
+        self.risk.set_open_count(len(self.ledger.list_open_trades(self.platform)))
+        # Demand higher confidence after recent losses
+        self.gate.min_confidence = self.risk.effective_min_confidence(self.base_min_confidence)
+
+        # Skip Groq when risk already blocks — avoids burning free-tier quota while stuck
+        from agents.llm_oracle import OracleResult
+
+        ask_llm_floor = float(self.agents_cfg.get("llm", {}).get("min_confidence_to_ask", 0.45))
+        risk_precheck = self.risk.allow(asset, council.side, payout_percent=payout)
+        if council.side == Side.FLAT or council.confidence < ask_llm_floor:
+            oracle = OracleResult(False, "skipped_low_setup", 0.0, abstained=True)
+        elif not risk_precheck.allowed:
+            oracle = OracleResult(False, f"skipped_risk:{risk_precheck.reason}", 0.0, abstained=True)
+        else:
+            oracle = self.oracle.review(market, council)
+
+        decision = self.gate.decide(
+            market,
+            council,
+            self.risk,
+            llm_veto=oracle.veto and not oracle.abstained,
+            llm_reason=oracle.reason,
+        )
+
+        bar_key = f"{asset}:{council.bar_time}:{council.side.value}"
+        votes_payload = [
+            {"agent": v.agent, "side": v.side.value, "confidence": v.confidence, "detail": v.detail}
+            for v in council.votes
+        ]
+        decision_id = self.ledger.record_decision(
+            platform=self.platform,
+            asset=asset,
+            bar_time=council.bar_time,
+            side=decision.side.value,
+            confidence=decision.confidence,
+            gate_action="approved" if decision.approved else "rejected",
+            gate_reason=decision.reason,
+            regime=market.regime.value,
+            llm_veto=decision.llm_veto,
+            llm_reason=decision.llm_reason,
+            votes=votes_payload,
+            context=decision.context,
+        )
+
+        write_status(
+            self.platform,
+            state="running",
+            desk="sentinel",
+            dry_run=self.dry_run,
+            last_signal={
+                "asset": asset,
+                "side": council.side.value,
+                "confidence": council.confidence,
+                "gate": decision.reason,
+                "regime": market.regime.value,
+                "llm_veto": decision.llm_veto,
+                "min_confidence": self.gate.min_confidence,
+                "stake_mult": self.risk.stake_multiplier(),
+                "careful": self.risk.careful.snapshot(),
+            },
+            last_votes=votes_payload,
+            decision_id=decision_id,
+        )
+
+        result = {
+            "asset": asset,
+            "side": council.side.value,
+            "confidence": council.confidence,
+            "approved": decision.approved,
+            "reason": decision.reason,
+            "regime": market.regime.value,
+            "llm_veto": decision.llm_veto,
+            "decision_id": decision_id,
+        }
+
+        if not decision.approved or council.side == Side.FLAT:
+            return result
+        # Binance Spot v1 is long-only — never send SELL entries to the exchange
+        if self.platform == "binance" and council.side in {Side.SELL, Side.PUT}:
+            result["status"] = "spot_long_only_skip"
+            result["reason"] = "spot_long_only_skip"
+            return result
+        # Do not stack another BUY while this asset already has an open demo position
+        if self.platform == "binance":
+            open_assets = {
+                str(r.get("asset")) for r in self.ledger.list_open_trades(self.platform)
+            }
+            if asset in open_assets:
+                result["status"] = "already_open"
+                result["reason"] = "already_open"
+                return result
+        if bar_key in self._seen:
+            result["status"] = "duplicate_bar"
+            return result
+        self._seen.add(bar_key)
+
+        order = self.executor.execute(
+            asset,
+            decision,
+            bar_time=council.bar_time,
+            stake_multiplier=self.risk.stake_multiplier(),
+        )
+        if order.ok:
+            self.watcher.register_open(
+                order,
+                asset,
+                decision_reason=decision.reason,
+                decision_id=decision_id,
+            )
+            self.risk.note_trade(asset)
+            # Replay dry-run: settle immediately from next bar so dashboard P/L moves
+            if self.dry_run and self.replay_csv and df is not None and len(df) >= 2:
+                entry = float(df.iloc[-2]["close"])
+                exit_p = float(df.iloc[-1]["close"])
+                side = order.direction.upper()
+                if side in {"CALL", "BUY"}:
+                    won = exit_p >= entry
+                else:
+                    won = exit_p <= entry
+                payout = float(market.payout_percent or 80) / 100.0
+                pnl = order.stake * payout if won else -order.stake
+                result_s = "win" if won else "loss"
+                self.ledger.update_trade_result(order.idempotency_key, result_s, pnl)
+                self._on_settled(pnl, result_s)
+                try:
+                    self.ledger.export_csv(self.platform)
+                except Exception:  # noqa: BLE001
+                    pass
+                emit(
+                    "trade",
+                    f"{result_s.upper()} {asset} {side} pnl={pnl:.2f}",
+                    platform=self.platform,
+                    asset=asset,
+                    result=result_s,
+                    pnl=pnl,
+                )
+                result["settled"] = result_s
+                result["pnl"] = pnl
+            self.notify.notify_entry(
+                self.platform,
+                asset=asset,
+                direction=order.direction,
+                stake=order.stake,
+                confidence=decision.confidence,
+                dry_run=order.dry_run,
+                regime=market.regime.value,
+            )
+            result["executed"] = True
+            result["dry_run"] = order.dry_run
+            emit(
+                "signal",
+                f"EXECUTE {asset} {order.direction} conf={decision.confidence:.2f}",
+                platform=self.platform,
+                asset=asset,
+                side=order.direction,
+                confidence=decision.confidence,
+            )
+        else:
+            result["executed"] = False
+            result["exec_error"] = order.message
+        return result
+
+    def run(self, *, once: bool = False) -> int:
+        setup_logging(os.getenv("LOG_LEVEL", "INFO"))
+        write_status(self.platform, state="starting", desk="sentinel", dry_run=self.dry_run)
+
+        if self.replay_csv:
+            self._load_replay()
+            logger.info("Replay mode CSV=%s assets=%s", self.replay_csv, self.assets)
+        elif self.platform == "binance":
+            self._ensure_binance()
+        elif self.platform == "quotex":
+            self._ensure_quotex_browser()
+            if self._store is None and self.replay_csv is None:
+                # Allow CSV via env for dry quotex without browser
+                sample = ROOT / "data" / "sample_eurusd_1m.csv"
+                if sample.exists():
+                    self.replay_csv = str(sample)
+                    self._load_replay()
+                    logger.info("Quotex dry fallback: using %s", sample)
+
+        emit(
+            "status",
+            f"Sentinel Desk started platform={self.platform} dry_run={self.dry_run} replay={bool(self.replay_csv)}",
+            platform=self.platform,
+            dry_run=self.dry_run,
+        )
+        # Non-blocking — Telegram often times out on this network
+        self.notify.notify_status(
+            self.platform,
+            f"Sentinel Desk started dry_run={self.dry_run} assets={self.assets}",
+        )
+        poll = float(self.agents_cfg.get("replay_poll_seconds" if self.replay_csv else "poll_seconds", 3 if self.replay_csv else 15))
+        if self.replay_csv:
+            poll = float(self.agents_cfg.get("replay_poll_seconds", 3))
+        try:
+            while True:
+                if self.shared.get("emergency_stop"):
+                    logger.warning("emergency_stop — halting desk")
+                    write_status(self.platform, state="emergency_stop")
+                    emit("status", "emergency_stop", platform=self.platform)
+                    break
+                # reload configs each loop (emergency stop, trading_enabled, chaos/learning knobs)
+                self.shared = load_shared()
+                self.risk.rm.shared_cfg = self.shared
+                self.agents_cfg = load_yaml("config/agents.yaml")
+                self.market.cfg = self.agents_cfg.get("regime", {}) or {}
+                self.market.session_cfg = self.agents_cfg.get("session", {}) or {}
+                if self.platform == "binance":
+                    self.platform_cfg = load_binance()
+                    self.council.strategy = self.platform_cfg.get("strategy", {})
+                    desk_bn = self.agents_cfg.get("platforms", {}).get("binance", {}) or {}
+                    self.executor.platform_cfg = {
+                        **desk_bn,
+                        "exits": self.platform_cfg.get("exits", {}),
+                        "hold_minutes": int(desk_bn.get("hold_minutes", 45)),
+                    }
+
+                if self.replay_csv:
+                    self._advance_replay()
+
+                for asset in self.assets:
+                    try:
+                        out = self.step_asset(asset)
+                        logger.info(
+                            "%s %s side=%s conf=%.2f gate=%s regime=%s cursor=%s",
+                            self.platform,
+                            asset,
+                            out.get("side"),
+                            float(out.get("confidence") or 0),
+                            out.get("reason") or out.get("status"),
+                            out.get("regime"),
+                            self._replay_cursor if self.replay_csv else "-",
+                        )
+                        emit(
+                            "tick",
+                            f"{asset} {out.get('side')} conf={float(out.get('confidence') or 0):.2f} gate={out.get('reason') or out.get('status')}",
+                            platform=self.platform,
+                            asset=asset,
+                            side=out.get("side"),
+                            confidence=out.get("confidence"),
+                            gate=out.get("reason") or out.get("status"),
+                            regime=out.get("regime"),
+                            cursor=self._replay_cursor if self.replay_csv else None,
+                        )
+                    except Exception:  # noqa: BLE001
+                        logger.exception("step failed for %s", asset)
+                        emit("error", f"step failed for {asset}", platform=self.platform, asset=asset)
+                self.watcher.poll()
+                write_status(
+                    self.platform,
+                    state="running",
+                    desk="sentinel",
+                    dry_run=self.dry_run,
+                    replay=bool(self.replay_csv),
+                    replay_cursor=self._replay_cursor if self.replay_csv else None,
+                    mode="walking_replay" if self.replay_csv else "live",
+                )
+                if once:
+                    break
+                time.sleep(poll)
+            return 0
+        finally:
+            write_status(self.platform, state="stopped", desk="sentinel")
+            emit("status", "desk_stopped", platform=self.platform)
+            if self.quotex_session:
+                self.quotex_session.close()
+            try:
+                self.ledger.export_csv(self.platform)
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Sentinel Desk multi-agent orchestrator")
+    parser.add_argument("--platform", choices=["quotex", "binance"], required=True)
+    parser.add_argument("--dry-run", action="store_true", default=True)
+    parser.add_argument("--live-demo", action="store_true", help="Place demo/testnet orders (NOT real money)")
+    parser.add_argument("--replay", help="OHLCV CSV path for offline/replay mode")
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--learn", action="store_true", help="Run Learner then exit")
+    args = parser.parse_args()
+    load_env()
+
+    if args.learn:
+        cfg = load_yaml("config/agents.yaml")
+        print(Learner(cfg).run(args.platform))
+        return 0
+
+    dry = not args.live_demo
+    if args.live_demo:
+        shared = load_shared()
+        if not shared.get("trading_enabled") and not shared.get("allow_live_trading"):
+            # live-demo still requires trading_enabled for non-dry; allow with warning if force
+            logger.warning("trading_enabled is false — staying in dry-run unless you set it true")
+            dry = True
+
+    desk = Desk(args.platform, dry_run=dry, replay_csv=args.replay)
+    return desk.run(once=args.once)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

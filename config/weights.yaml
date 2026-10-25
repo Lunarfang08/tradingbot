@@ -1,0 +1,16 @@
+# Learned / calibrated weights — restored balanced voters for Binance Spot demo learning.
+# Online learner will update these after settled Binance trades.
+version: 22
+updated_at: '2026-10-24T18:00:00+00:00'
+min_confidence: 0.40
+voters:
+  rsi_ema_bb: 0.35
+  candle_pattern: 0.15
+  mtf_alignment: 0.30
+  mean_reversion_band: 0.20
+stats:
+  accuracy_percent: 0.0
+  samples: 0
+  note: Reset for Binance demo Spot collection (old Quotex replay weights archived conceptually)
+changelog:
+- v22 reset balanced voters for Binance demo Spot learning after Quotex-only weight collapse

@@ -1,0 +1,99 @@
+# Sentinel Desk agent configuration
+# Start selective but demo-visible; Learner/calibrate can raise this later
+min_confidence: 0.40
+poll_seconds: 15
+replay_poll_seconds: 3
+replay_step_bars: 2
+max_concurrent_trades: 2
+asset_cooldown_seconds: 120
+candle_edge_block_seconds: 5
+
+regime:
+  adx_period: 14
+  atr_period: 14
+  atr_lookback: 100
+  chaos_atr_percentile: 90
+  trend_adx_min: 25
+  range_adx_max: 20
+  # false while collecting Binance demo fills + agent learning (re-enable later)
+  block_chaos: false
+
+session:
+  # UTC hours considered tradeable (London+NY overlap bias)
+  allowed_hours_utc: [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+  block_outside_session: false
+
+voters:
+  rsi_ema_bb:
+    weight: 0.35
+  candle_pattern:
+    weight: 0.15
+  mtf_alignment:
+    weight: 0.30
+  mean_reversion_band:
+    weight: 0.20
+
+llm:
+  enabled: true
+  provider: groq  # groq | openrouter | none
+  # Groq account model IDs (llama-3.1-8b-instant is gone on this key)
+  model_groq: openai/gpt-oss-20b
+  model_openrouter: liquid/lfm-2.5-2.6b:free
+  timeout_seconds: 4
+  veto_enabled: true
+  # Only ask LLM when council already has a non-FLAT idea
+  min_confidence_to_ask: 0.45
+  annotate_only_if_disabled: true
+
+risk:
+  min_payout_percent: 80
+  daily_loss_limit_usd: 20
+  # Live/demo day cap; walking replay uses replay_daily_trade_limit (below)
+  daily_trade_limit: 30
+  replay_daily_trade_limit: 500
+  consecutive_loss_stop: 3
+  martingale_enabled: false
+
+# After a mistake: pause, cut stake, demand higher confidence; ease back on wins
+careful:
+  enabled: true
+  conf_boost_per_loss: 0.05
+  max_conf_boost: 0.25
+  stake_cut_per_loss: 0.35
+  min_stake_mult: 0.25
+  cooldown_mult_per_loss: 1.0
+  pause_seconds_after_loss: 60
+  replay_pause_seconds_after_loss: 0
+  wins_to_ease: 2
+  ease_conf_step: 0.02
+  ease_stake_step: 0.25
+
+learner:
+  min_samples: 30
+  target_accuracy: 95.0
+  min_trades_per_14d: 100
+  weights_path: config/weights.yaml
+  # Learn while trading (not only nightly --learn)
+  online_enabled: true
+  online_min_samples: 5
+  online_every_n_trades: 3
+  online_recompute_on_loss: true
+  online_loss_conf_step: 0.03
+  online_win_conf_step: 0.01
+  online_min_conf_floor: 0.40
+  online_min_conf_ceiling: 0.92
+
+platforms:
+  quotex:
+    assets: [EURUSD, GBPUSD]
+    expiry: 1m
+    stake: 2.0
+  binance:
+    pairs: [ETH/USDT, BTC/USDT]
+    timeframe: 15m
+    # Small demo size while agents learn (~$12–$30 notional)
+    risk_percent: 0.5
+    min_notional_usdt: 12
+    max_notional_usdt: 30
+    # Flatten leftover position if TP not hit (desk must be running)
+    hold_minutes: 25

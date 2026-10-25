@@ -1,0 +1,32 @@
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Python
+*.pyc
+__pycache__/
+.venv/
+venv/
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Runtime / generated
+logs/*
+!logs/.gitkeep
+reports/*
+!reports/.gitkeep
+data/*
+!data/.gitkeep
+!data/sample_*.csv
+
+# Editor / OS
+.DS_Store
+.idea/
+.vscode/
+
+# Compiled MT5
+*.ex5
+*.ex4
