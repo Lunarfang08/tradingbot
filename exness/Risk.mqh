@@ -94,6 +94,34 @@ void Risk_CloseOpposite(long magic, int signal)
    }
 }
 
+void Risk_UpdateConsecLosses(long magic)
+{
+   // Count most recent closed deals for this magic; update RaflayConsecLoss GV.
+   // Uses history of today.
+   datetime from = TimeCurrent() - 7 * 24 * 3600;
+   if(!HistorySelect(from, TimeCurrent()))
+      return;
+   int consec = 0;
+   int total = HistoryDealsTotal();
+   for(int i = total - 1; i >= 0; i--)
+   {
+      ulong ticket = HistoryDealGetTicket(i);
+      if(ticket == 0) continue;
+      if(HistoryDealGetInteger(ticket, DEAL_MAGIC) != magic) continue;
+      long entry = HistoryDealGetInteger(ticket, DEAL_ENTRY);
+      if(entry != DEAL_ENTRY_OUT && entry != DEAL_ENTRY_OUT_BY)
+         continue;
+      double profit = HistoryDealGetDouble(ticket, DEAL_PROFIT)
+                    + HistoryDealGetDouble(ticket, DEAL_SWAP)
+                    + HistoryDealGetDouble(ticket, DEAL_COMMISSION);
+      if(profit < 0)
+         consec++;
+      else if(profit > 0)
+         break;
+   }
+   GlobalVariableSet("RaflayConsecLoss", (double)consec);
+}
+
 void Risk_TrailOpen(long magic, double atr_mult)
 {
    double atr = 0;

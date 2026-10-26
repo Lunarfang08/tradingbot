@@ -1,6 +1,7 @@
 # Sentinel Desk agent configuration
-# Start selective but demo-visible; Learner/calibrate can raise this later
-min_confidence: 0.40
+# DEMO SMOKE: 0.26 so weak-but-real CALL (~0.28) can place one demo trade to verify Buy/Sell.
+# Raise to 0.40+ again after smoke test (Stage B / acceptance).
+min_confidence: 0.26
 poll_seconds: 15
 replay_poll_seconds: 3
 replay_step_bars: 2
@@ -42,7 +43,8 @@ llm:
   timeout_seconds: 4
   veto_enabled: true
   # Only ask LLM when council already has a non-FLAT idea
-  min_confidence_to_ask: 0.45
+  # DEMO SMOKE: align with lower gate; raise with min_confidence after test
+  min_confidence_to_ask: 0.26
   annotate_only_if_disabled: true
 
 risk:
@@ -73,21 +75,22 @@ learner:
   target_accuracy: 95.0
   min_trades_per_14d: 100
   weights_path: config/weights.yaml
-  # Learn while trading (not only nightly --learn)
-  online_enabled: true
+  # DEMO SMOKE: pause online learn so weights don't collapse to CALL-only again
+  online_enabled: false
   online_min_samples: 5
   online_every_n_trades: 3
   online_recompute_on_loss: true
   online_loss_conf_step: 0.03
   online_win_conf_step: 0.01
-  online_min_conf_floor: 0.40
+  online_min_conf_floor: 0.26  # DEMO SMOKE (was 0.40)
   online_min_conf_ceiling: 0.92
 
 platforms:
   quotex:
-    assets: [EURUSD, GBPUSD]
+    # Single focus pair — matches config/quotex.yaml (no EUR↔GBP switching)
+    assets: [GBPUSD]
     expiry: 1m
-    stake: 2.0
+    stake: 1.0
   binance:
     pairs: [ETH/USDT, BTC/USDT]
     timeframe: 15m

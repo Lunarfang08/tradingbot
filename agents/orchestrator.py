@@ -124,6 +124,8 @@ class Desk:
         self.learner = Learner(self.agents_cfg, self.ledger)
         self.quotex_session = None
         self.quotex_feed = None
+        self.quotex_market = None
+        self._quotex_reconnect_attempts = 0
         self.binance_exchange = None
         self.binance_feed = None
         self._store = None
@@ -168,14 +170,27 @@ class Desk:
         from quotex.feed import QuotexFeed
         from quotex.market_data import CandleStore
 
+        from quotex.market_data import QuotexMarketData
+
         email, password = credentials_from_env()
         self._store = CandleStore()
         self.quotex_session = QuotexSession(self.platform_cfg, email, password)
         page = self.quotex_session.start()
+        self.quotex_market = QuotexMarketData(page, self.platform_cfg, store=self._store)
         self.quotex_feed = QuotexFeed(page, store=self._store)
         self.quotex_feed.attach()
-        self.executor.quotex_executor = QuotexExecutor(page, self.platform_cfg)
+        # Open EUR/USD + GBP/USD (etc.) as chart tabs so the desk can switch without manual UI
+        try:
+            tabs = self.quotex_market.ensure_asset_tabs(list(self.assets))
+            logger.info("Quotex asset tabs at start: %s", tabs)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ensure_asset_tabs failed: %s", exc)
+        self.executor.quotex_executor = QuotexExecutor(
+            page, self.platform_cfg, market_data=self.quotex_market, feed=self.quotex_feed
+        )
         self.watcher.quotex_feed = self.quotex_feed
+        self._quotex_reconnect_attempts = 0
+        self._qx_select_fail_bucket: dict[str, int] = {}
 
     def _load_replay(self) -> dict[str, pd.DataFrame]:
         from quotex.market_data import CandleStore
@@ -300,19 +315,37 @@ class Desk:
 
         # Quotex live store
         if self._store is not None:
-            df = self._store.get(asset, min_bars=60)
+            need = int(self.platform_cfg.get("loop", {}).get("min_candles", 60))
+            df = self._store.get(asset, min_bars=need)
             if df is not None:
                 return df, _resample_ohlcv(df, "5min")
+            # Surface partial progress for DOM/WS warmup
+            partial = self._store.get(asset, min_bars=1)
+            if partial is not None:
+                return partial, None
         return None, None
 
     def step_asset(self, asset: str) -> dict[str, Any]:
+        need = int(self.platform_cfg.get("loop", {}).get("min_candles", 60))
         df, higher = self._candles(asset)
-        if df is None or len(df) < 60:
-            return {"asset": asset, "status": "waiting_candles"}
+        if df is None or len(df) < need:
+            have = 0 if df is None else len(df)
+            return {"asset": asset, "status": f"waiting_candles ({have}/{need})", "bars": have}
 
         payout = None
-        if self.platform == "quotex" and self.quotex_feed is None:
-            payout = 85.0  # assume filter pass on replay/dry
+        if self.platform == "quotex":
+            if self.quotex_market is not None:
+                try:
+                    # Read payout only if already on this chart — do not switch tabs here
+                    active = self.quotex_market.detect_active_asset()
+                    want = str(asset).replace("/", "").upper()
+                    if active == want or active is None:
+                        payout = self.quotex_market.read_payout_percent()
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("live payout read: %s", exc)
+            elif self.quotex_feed is None:
+                # Replay/dry without browser — assume filter pass
+                payout = 85.0
 
         market = self.market.evaluate(asset, df.iloc[:-1], payout_percent=payout)
         binary = self.platform == "quotex"
@@ -412,6 +445,27 @@ class Desk:
             result["status"] = "duplicate_bar"
             return result
         self._seen.add(bar_key)
+
+        # DEMO SMOKE: force alternate CALL/PUT so Sell wiring is verified on Quotex demo
+        smoke = (self.platform_cfg.get("demo_smoke") or {}) if self.platform == "quotex" else {}
+        if (
+            self.platform == "quotex"
+            and not self.dry_run
+            and str(self.platform_cfg.get("account_mode", "demo")).lower() == "demo"
+            and bool(smoke.get("alternate_sides", False))
+        ):
+            last = getattr(self, "_qx_last_placed_side", None)
+            want = Side.PUT if last != Side.PUT else Side.CALL
+            if decision.side != want:
+                logger.info(
+                    "DEMO SMOKE alternate_sides: flipping %s → %s (verify Buy AND Sell)",
+                    decision.side.value,
+                    want.value,
+                )
+                decision.side = want
+                result["side"] = want.value
+                result["reason"] = f"{decision.reason}+smoke_alt_{want.value}"
+            self._qx_last_placed_side = want
 
         order = self.executor.execute(
             asset,
@@ -537,6 +591,106 @@ class Desk:
 
                 if self.replay_csv:
                     self._advance_replay()
+
+                # Quotex live: DOM candle fallback + session reconnect
+                if self.platform == "quotex" and self.quotex_session is not None and not self.replay_csv:
+                    try:
+                        # Soft recover from Tournaments bounce before declaring session dead
+                        self.quotex_session.ensure_trade_page()
+                        alive = self.quotex_session._looks_logged_in()
+                    except Exception:  # noqa: BLE001
+                        alive = False
+                    sess_cfg = self.platform_cfg.get("session", {}) or {}
+                    if not alive and bool(sess_cfg.get("auto_reconnect", True)):
+                        max_att = int(sess_cfg.get("max_reconnect_attempts", 5))
+                        self._quotex_reconnect_attempts += 1
+                        if self._quotex_reconnect_attempts > max_att:
+                            raise RuntimeError(f"Quotex reconnect exhausted ({max_att})")
+                        logger.warning(
+                            "Quotex session lost — reconnect %s/%s",
+                            self._quotex_reconnect_attempts,
+                            max_att,
+                        )
+                        page = self.quotex_session.reconnect()
+                        from quotex.market_data import QuotexMarketData
+                        from quotex.executor import QuotexExecutor
+
+                        self.quotex_market = QuotexMarketData(page, self.platform_cfg, store=self._store)
+                        if self.quotex_feed is not None:
+                            self.quotex_feed.rebind(page)
+                        self.executor.quotex_executor = QuotexExecutor(
+                            page,
+                            self.platform_cfg,
+                            market_data=self.quotex_market,
+                            feed=self.quotex_feed,
+                        )
+                        self.watcher.quotex_feed = self.quotex_feed
+                    elif alive:
+                        self._quotex_reconnect_attempts = 0
+                    if self.quotex_feed is not None:
+                        # Stick to the open chart — never flip tabs every poll (breaks candles)
+                        active = None
+                        if self.quotex_market is not None:
+                            try:
+                                active = self.quotex_market.detect_active_asset()
+                            except Exception:  # noqa: BLE001
+                                active = None
+                        stick = bool(
+                            (self.platform_cfg.get("loop") or {}).get("stick_to_active_chart", True)
+                        )
+                        matched = False
+                        if stick:
+                            # Map active chart → config asset and scrape only that
+                            for asset in self.assets:
+                                want = str(asset).replace("/", "").upper()
+                                if active and active == want:
+                                    self.quotex_feed.poll_dom_fallback(asset)
+                                    matched = True
+                                    break
+                            if not matched and self.assets:
+                                # Chart unknown/mismatch: scrape into primary config asset
+                                # without switching UI (user should leave GBP/USD open)
+                                primary = self.assets[0]
+                                self.quotex_feed.poll_dom_fallback(primary)
+                                matched = True
+                                now_m = int(time.time() // 120)
+                                if active and getattr(self, "_qx_pair_warn_bucket", None) != now_m:
+                                    self._qx_pair_warn_bucket = now_m
+                                    logger.warning(
+                                        "Chart shows %s; config focus is %s — leave %s open in "
+                                        "Chrome for Testing (no auto-switching).",
+                                        active,
+                                        primary,
+                                        primary,
+                                    )
+                        else:
+                            for asset in self.assets:
+                                want = str(asset).replace("/", "").upper()
+                                if active == want:
+                                    self.quotex_feed.poll_dom_fallback(asset)
+                                    matched = True
+                        if self.quotex_feed.ws_frame_count == 0:
+                            # Throttle: once per ~2 minutes
+                            now_m = int(time.time() // 120)
+                            if getattr(self, "_qx_ws_warn_bucket", None) != now_m:
+                                self._qx_ws_warn_bucket = now_m
+                                logger.info(
+                                    "Quotex feed: 0 WS frames — DOM candles only "
+                                    "(need %s bars; leave running)",
+                                    int(self.platform_cfg.get("loop", {}).get("min_candles", 60)),
+                                )
+                    # Do not place while UI shows live money
+                    try:
+                        if self.quotex_session.is_live_account_ui():
+                            logger.error(
+                                "LIVE account in UI — skipping ticks. "
+                                "In Chromium: open balance → select DEMO ACCOUNT, or go to /en/demo-trade"
+                            )
+                            write_status(self.platform, state="refusing_live_account")
+                            time.sleep(poll)
+                            continue
+                    except Exception:  # noqa: BLE001
+                        pass
 
                 for asset in self.assets:
                     try:

@@ -45,49 +45,136 @@ class QuotexSession:
 
     def login(self) -> None:
         assert self.page is not None
-        url = self.cfg.get("base_url", "https://qxbroker.com/en/sign-in")
+        url = self.cfg.get("base_url", "https://quotex.com/en/sign-in")
         logger.info("Opening Quotex login: %s", url)
         self.page.goto(url, wait_until="domcontentloaded")
 
         # If already logged in (session restored), skip form
         if self._looks_logged_in():
             logger.info("Already logged in via saved session")
-            self._ensure_demo_mode()
-            self._save_state()
+            self._after_login()
             return
 
-        email_sel = self.selectors.get("email_input", 'input[type="email"]')
+        email_sel = self.selectors.get("email_input", 'input[type="email"], input[name="email"]')
         pass_sel = self.selectors.get("password_input", 'input[type="password"]')
         btn_sel = self.selectors.get("login_button", 'button[type="submit"]')
+        wait_ms = int(self.session_cfg.get("login_wait_ms", 120_000))
+        filled = False
+        deadline = wait_ms
+        step = 2000
+        elapsed = 0
 
-        self.page.wait_for_selector(email_sel, timeout=30000)
-        self.page.fill(email_sel, self.email)
-        self.page.fill(pass_sel, self.password)
-        self.page.click(btn_sel)
-        self.page.wait_for_timeout(5000)
+        logger.info(
+            "Waiting up to %ss for trading screen — auto-fill login if form appears, "
+            "or sign in manually in the Chromium window (captcha/2FA OK)",
+            wait_ms // 1000,
+        )
+
+        while elapsed < deadline:
+            if self._looks_logged_in():
+                logger.info("Trading screen detected (manual or auto login)")
+                self._after_login()
+                return
+
+            if not filled:
+                try:
+                    email_loc = self.page.locator(email_sel).first
+                    if email_loc.is_visible(timeout=500):
+                        email_loc.fill(self.email)
+                        self.page.locator(pass_sel).first.fill(self.password)
+                        self.page.locator(btn_sel).first.click(timeout=5000)
+                        filled = True
+                        logger.info("Submitted login form; waiting for trade UI / captcha…")
+                except Exception:  # noqa: BLE001
+                    pass
+
+            self.page.wait_for_timeout(step)
+            elapsed += step
 
         if not self._looks_logged_in():
-            # Captcha / 2FA / UI change — do not bypass; surface clearly
             raise RuntimeError(
-                "Quotex login did not reach the trading screen. "
-                "Complete any captcha/verification manually in the opened browser, "
-                "then re-run. Selectors may need updating if the site UI changed."
+                "Quotex login did not reach the trading screen within "
+                f"{wait_ms // 1000}s. Sign in manually in the opened browser "
+                "(captcha/2FA), stay on the trade page, then re-run."
             )
 
+        self._after_login()
+
+    def _after_login(self) -> None:
         self._ensure_demo_mode()
         self._save_state()
-        logger.info("Quotex login OK (mode=%s)", self.cfg.get("account_mode", "demo"))
+        logger.info("Quotex login OK (mode=%s url=%s)", self.cfg.get("account_mode", "demo"), self.page.url)
 
     def _looks_logged_in(self) -> bool:
         assert self.page is not None
-        url = self.page.url.lower()
-        if "trade" in url or "cabinet" in url or "demo" in url:
-            return True
-        # Heuristic: presence of deal / chart area
         try:
-            return self.page.locator("canvas, .chart, #chart").count() > 0
+            url = self.page.url.lower()
         except Exception:  # noqa: BLE001
             return False
+        # Tournaments / promo pages are logged-in but NOT the trade desk
+        if "tournament" in url:
+            return False
+        # /en/trade, /en/demo-trade, cabinet — not sign-in / settings alone
+        if any(p in url for p in ("/trade", "demo-trade", "/cabinet")):
+            return True
+        if "sign-in" in url or "sign_in" in url or "/login" in url:
+            return False
+        # Heuristic: chart / deal panel present
+        try:
+            return self.page.locator("canvas, .chart, #chart, .section-deal").count() > 0
+        except Exception:  # noqa: BLE001
+            return False
+
+    def ensure_trade_page(self) -> bool:
+        """If Quotex bounced to Tournaments/settings, soft-nav back to demo-trade."""
+        assert self.page is not None
+        try:
+            url = self.page.url.lower()
+        except Exception:  # noqa: BLE001
+            return False
+        if "demo-trade" in url or (url.rstrip("/").endswith("/trade") and "tournament" not in url):
+            return True
+        if "tournament" in url or "trade" not in url:
+            demo_url = "https://quotex.com/en/demo-trade"
+            logger.warning("Off trade desk (%s) — navigating back to %s", url, demo_url)
+            try:
+                self.page.goto(demo_url, wait_until="domcontentloaded")
+                self.page.wait_for_timeout(1200)
+                self._ensure_demo_mode()
+                self._save_state()
+                return "demo-trade" in self.page.url.lower() or "trade" in self.page.url.lower()
+            except Exception as exc:  # noqa: BLE001
+                logger.error("ensure_trade_page failed: %s", exc)
+                return False
+        return True
+
+    def is_live_account_ui(self) -> bool:
+        """True if the open page looks like real/live money (must not trade)."""
+        assert self.page is not None
+        try:
+            url = self.page.url.lower()
+        except Exception:  # noqa: BLE001
+            url = ""
+        if "demo-trade" in url:
+            return False
+        try:
+            snippet = self.page.evaluate(
+                """() => {
+                  const pick = document.querySelector(
+                    '[class*="usermenu"], [class*="balance"], [class*="account-info"], header'
+                  );
+                  const t = (pick ? pick.innerText : document.body.innerText.slice(0, 800)) || '';
+                  return t;
+                }"""
+            )
+            t = str(snippet or "").upper()
+            if "DEMO ACCOUNT" in t:
+                return False
+            if "LIVE ACCOUNT" in t or "REAL ACCOUNT" in t:
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
     def _ensure_demo_mode(self) -> None:
         assert self.page is not None
@@ -96,15 +183,50 @@ class QuotexSession:
             raise RuntimeError(
                 "Refusing Quotex real/live mode. Set account_mode: demo until owner allows live."
             )
-        demo_sel = self.selectors.get("demo_switch", "text=Demo")
+        # Prefer dedicated demo-trade URL (quotex.com)
         try:
-            loc = self.page.locator(demo_sel)
-            if loc.count() > 0:
-                loc.first.click(timeout=3000)
-                self.page.wait_for_timeout(1000)
-                logger.info("Switched / confirmed Demo mode")
+            cur = self.page.url.lower()
+            if "demo-trade" not in cur:
+                demo_url = "https://quotex.com/en/demo-trade"
+                logger.info("Navigating to demo trade UI: %s", demo_url)
+                self.page.goto(demo_url, wait_until="domcontentloaded")
+                self.page.wait_for_timeout(1500)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not click Demo switch automatically: %s", exc)
+            logger.warning("demo-trade navigation failed: %s", exc)
+
+        # Open account menu and pick Demo if still on live
+        for attempt in range(3):
+            if not self.is_live_account_ui():
+                logger.info("Demo account confirmed in UI")
+                return
+            logger.warning("LIVE account detected — attempt %s to switch to Demo", attempt + 1)
+            try:
+                # Click balance / account badge to open switcher
+                for sel in (
+                    "text=LIVE ACCOUNT",
+                    "text=Live account",
+                    "text=/\\$/",
+                    "[class*='balance']",
+                    "[class*='account-info']",
+                ):
+                    loc = self.page.locator(sel)
+                    if loc.count() > 0:
+                        loc.first.click(timeout=2500)
+                        self.page.wait_for_timeout(600)
+                        break
+                demo_opt = self.page.locator("text=Demo account, text=DEMO ACCOUNT, text=Demo")
+                if demo_opt.count() > 0:
+                    demo_opt.first.click(timeout=3000)
+                    self.page.wait_for_timeout(1200)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Demo switch click failed: %s", exc)
+
+        if self.is_live_account_ui():
+            raise RuntimeError(
+                "Quotex UI is still on LIVE / real account. "
+                "In the Chromium window open the balance menu and select DEMO ACCOUNT ($2000), "
+                "then re-run --live-demo. Refusing to continue on live money."
+            )
 
     def _save_state(self) -> None:
         assert self.context is not None

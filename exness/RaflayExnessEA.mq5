@@ -3,7 +3,7 @@
 //| Exness / MT5 EA — RSI + EMA strategy (mirrors docs/STRATEGY.md)  |
 //+------------------------------------------------------------------+
 #property copyright "RAFLAY / DELOVINA"
-#property version   "1.00"
+#property version   "1.10"
 #property strict
 
 #include "Indicators.mqh"
@@ -18,9 +18,12 @@ input double SL_ATR_Mult           = 1.5;
 input double TP_RR                 = 2.0;
 input bool   TrailingEnabled       = false;
 input double TrailingATR_Mult      = 1.0;
+input int    TrailingTimerSeconds  = 30;
 input int    MaxSpreadPoints       = 25;
 input bool   NewsFilterEnabled     = true;
 input int    NewsPauseMinutes      = 30;
+input string NewsCalendarFile      = "news_calendar.csv";
+input string NewsCurrencies        = "USD,EUR,GBP";
 input bool   SessionFilterEnabled  = true;
 input int    SessionStartHour      = 7;
 input int    SessionEndHour        = 21;
@@ -29,6 +32,10 @@ input double DailyLossPercent      = 5.0;
 input double MaxDrawdownPercent    = 15.0;
 input int    MaxConsecutiveLosses  = 5;
 input bool   CloseOnOpposite       = true;
+// STRATEGY.md: hedging / grid / martingale stay OFF — Init refuses if enabled
+input bool   HedgingEnabled        = false;
+input bool   GridEnabled           = false;
+input bool   MartingaleEnabled     = false;
 input bool   TelegramEnabled       = true;
 input string TelegramBotToken      = "";
 input string TelegramChatId        = "";
@@ -43,14 +50,24 @@ datetime g_last_bar_time = 0;
 
 int OnInit()
 {
+   if(HedgingEnabled || GridEnabled || MartingaleEnabled)
+   {
+      Print("RaflayExnessEA REFUSED: Hedging/Grid/Martingale must stay false (docs/STRATEGY.md).");
+      return(INIT_FAILED);
+   }
    Print("RaflayExnessEA init Magic=", MagicNumber);
    if(TelegramEnabled)
       Notify_Configure(TelegramBotToken, TelegramChatId);
+   // Trailing / consec-loss bookkeeping timer
+   int timer_s = MathMax(5, TrailingTimerSeconds);
+   if(!EventSetTimer(timer_s))
+      Print("EventSetTimer failed err=", GetLastError());
    return(INIT_SUCCEEDED);
 }
 
 void OnDeinit(const int reason)
 {
+   EventKillTimer();
    Print("RaflayExnessEA deinit reason=", reason);
 }
 
@@ -66,7 +83,7 @@ void OnTick()
       return;
    if(Filters_SpreadTooWide(_Symbol, MaxSpreadPoints))
       return;
-   if(NewsFilterEnabled && Filters_NewsPause(NewsPauseMinutes))
+   if(NewsFilterEnabled && Filters_NewsPause(NewsPauseMinutes, NewsCalendarFile, NewsCurrencies))
       return;
    if(!Risk_AllowNewTrade(MagicNumber, MaxOpenTrades, DailyLossPercent, MaxDrawdownPercent, MaxConsecutiveLosses))
       return;
@@ -119,6 +136,16 @@ void OnTick()
 
 void OnTimer()
 {
+   Risk_UpdateConsecLosses(MagicNumber);
    if(TrailingEnabled)
       Risk_TrailOpen(MagicNumber, TrailingATR_Mult);
+}
+
+void OnTradeTransaction(const MqlTradeTransaction& trans,
+                        const MqlTradeRequest& request,
+                        const MqlTradeResult& result)
+{
+   // Refresh consecutive-loss GV when our deals close
+   if(trans.type == TRADE_TRANSACTION_DEAL_ADD)
+      Risk_UpdateConsecLosses(MagicNumber);
 }

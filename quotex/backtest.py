@@ -24,6 +24,7 @@ def simulate(
     asset: str,
     *,
     payout_percent: float = 80.0,
+    step: int = 1,
 ) -> pd.DataFrame:
     """Replay closed candles; settle binary CALL/PUT vs next N closes."""
     strategy = cfg.get("strategy", {})
@@ -36,12 +37,21 @@ def simulate(
         return pd.DataFrame()
 
     rows = []
-    # Need future bars for settlement
-    for i in range(50, len(df) - minutes):
-        window = df.iloc[: i + 1]
+    # Sliding lookback keeps indicator windows bounded
+    lookback = 200
+    step = max(1, int(step))
+    last_side = None
+    last_bar = None
+    for i in range(50, len(df) - minutes, step):
+        start = max(0, i + 1 - lookback)
+        window = df.iloc[start : i + 1]
         sig = evaluate(window, strategy, binary=True)
         if sig.side == Side.FLAT:
             continue
+        # Deduplicate same bar signal
+        if sig.bar_time == last_bar and sig.side == last_side:
+            continue
+        last_bar, last_side = sig.bar_time, sig.side
         entry = float(df.iloc[i]["close"])
         exit_price = float(df.iloc[i + minutes]["close"])
         if sig.side == Side.CALL:

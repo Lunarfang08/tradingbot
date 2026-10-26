@@ -11,6 +11,17 @@ from shared.ledger import Ledger
 logger = logging.getLogger(__name__)
 
 
+def _meta_dry(row: dict[str, Any]) -> bool:
+    import json
+
+    meta = row.get("meta_json") or "{}"
+    try:
+        meta_d = json.loads(meta) if isinstance(meta, str) else (meta or {})
+    except json.JSONDecodeError:
+        return False
+    return bool(meta_d.get("dry_run"))
+
+
 class TradeWatcher:
     def __init__(
         self,
@@ -109,8 +120,9 @@ class TradeWatcher:
         result = None
         exit_price = price
 
-        # Prefer the actual take-profit order. Old cancelled ids must not block settlement.
+        # Prefer actual TP / SL exchange orders when ids are known.
         tp_id = meta_d.get("tp_id")
+        sl_id = meta_d.get("sl_id")
         if tp_id:
             try:
                 od = self.binance_exchange.fetch_order(str(tp_id), asset)
@@ -121,6 +133,16 @@ class TradeWatcher:
                     result = "win" if (entry <= 0 or exit_price >= entry) else "loss"
             except Exception as exc:  # noqa: BLE001
                 logger.debug("tp order lookup %s: %s", tp_id, exc)
+        if result is None and sl_id:
+            try:
+                od = self.binance_exchange.fetch_order(str(sl_id), asset)
+                status = str(od.get("status") or "").lower()
+                filled = float(od.get("filled") or 0)
+                if status in {"closed", "filled"} and filled > 0:
+                    exit_price = float(od.get("average") or od.get("price") or price)
+                    result = "loss"
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("sl order lookup %s: %s", sl_id, exc)
 
         if result is None and take and free_base <= max(amount * 0.05, 1e-12) and price >= take * 0.998:
             result = "win"
@@ -201,12 +223,26 @@ class TradeWatcher:
         opens = self.ledger.list_open_trades(self.platform)
         now = datetime.now(timezone.utc)
 
-        # Quotex: consume settlement events from feed
-        feed_events = {}
+        # Quotex: consume settlement events from feed (index by id + normalized asset)
+        feed_by_id: dict[str, Any] = {}
+        feed_by_asset: dict[str, list] = {}
         if self.quotex_feed is not None:
             for evt in self.quotex_feed.pop_settlements():
-                feed_events[evt.trade_id] = evt
-                feed_events[evt.asset] = evt
+                if evt.trade_id:
+                    feed_by_id[str(evt.trade_id)] = evt
+                norm = str(evt.asset or "").replace("/", "").replace("_", "").upper()
+                feed_by_asset.setdefault(norm, []).append(evt)
+            # Also try DOM history when opens are past expiry and WS silent
+            try:
+                opens_live = [r for r in opens if not _meta_dry(r)]
+                if opens_live:
+                    for evt in self.quotex_feed.scrape_deals_history():
+                        norm = str(evt.asset or "").replace("/", "").replace("_", "").upper()
+                        feed_by_asset.setdefault(norm, []).append(evt)
+                        if evt.trade_id:
+                            feed_by_id[str(evt.trade_id)] = evt
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("deals history poll: %s", exc)
 
         for row in opens:
             key = row["idempotency_key"]
@@ -232,12 +268,35 @@ class TradeWatcher:
                         pass
                 continue
 
-            # Live Quotex settlement match by asset (best-effort)
-            evt = feed_events.get(asset)
-            if evt is not None:
-                self.ledger.update_trade_result(key, evt.result, float(evt.pnl))
-                self._emit_settled(float(evt.pnl), str(evt.result))
-                settled.append({"key": key, "result": evt.result, "pnl": float(evt.pnl)})
+            # Live Quotex: match by trade_id first, then asset + time window
+            evt = None
+            order_id = str(meta_d.get("order_id") or meta_d.get("trade_id") or "")
+            if order_id and order_id in feed_by_id:
+                evt = feed_by_id[order_id]
+            else:
+                norm_asset = str(asset).replace("/", "").replace("_", "").upper()
+                candidates = feed_by_asset.get(norm_asset) or feed_by_asset.get(asset) or []
+                # Prefer newest unused settlement for this asset
+                for cand in reversed(candidates):
+                    if cand.result in {"win", "loss"}:
+                        evt = cand
+                        break
+
+            if evt is not None and self.platform == "quotex":
+                pnl = float(evt.pnl)
+                if pnl == 0 and evt.result in {"win", "loss"}:
+                    stake = float(row.get("stake") or 0)
+                    payout = float(meta_d.get("payout") or 80) / 100.0
+                    pnl = stake * payout if evt.result == "win" else -stake
+                self.ledger.update_trade_result(key, evt.result, pnl)
+                self._emit_settled(pnl, str(evt.result))
+                settled.append({"key": key, "result": evt.result, "pnl": pnl})
+                # consume so another open doesn't reuse same event
+                if evt.trade_id in feed_by_id:
+                    del feed_by_id[evt.trade_id]
+                norm = str(evt.asset or "").replace("/", "").replace("_", "").upper()
+                if norm in feed_by_asset:
+                    feed_by_asset[norm] = [e for e in feed_by_asset[norm] if e is not evt]
                 continue
 
             # Binance Spot demo: settle via TP fill / SL / hold timeout

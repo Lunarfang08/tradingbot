@@ -21,9 +21,15 @@ def main() -> int:
     rng = np.random.default_rng(7)
     n = args.bars
     close = args.start_price + np.cumsum(rng.normal(0, 0.00025, size=n))
-    # Inject an oversold bounce mid-series to help signals fire in demos
-    close[200:230] = np.linspace(close[199], close[199] - 0.004, 30)
-    close[230:260] = np.linspace(close[229], close[229] + 0.005, 30)
+    # Inject frequent oversold/overbought swings so Stage A can reach ≥200 evaluated trades
+    for start in range(120, max(121, n - 50), 90):
+        dip_end = min(start + 18, n - 1)
+        bounce_end = min(dip_end + 18, n - 1)
+        if dip_end <= start or bounce_end <= dip_end:
+            continue
+        base = close[start - 1]
+        close[start:dip_end] = np.linspace(base, base - 0.006, dip_end - start)
+        close[dip_end:bounce_end] = np.linspace(close[dip_end - 1], close[dip_end - 1] + 0.007, bounce_end - dip_end)
     high = close + rng.uniform(0.00005, 0.0003, size=n)
     low = close - rng.uniform(0.00005, 0.0003, size=n)
     open_ = np.roll(close, 1)

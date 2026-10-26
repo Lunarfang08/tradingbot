@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from datetime import datetime, timezone
 from typing import Any
 
 import httpx
@@ -70,3 +71,21 @@ class TelegramNotifier:
 
     def notify_status(self, platform: str, message: str) -> None:
         self.send(f"[{platform}] {message}")
+
+    def notify_daily_summary(self, platform: str, metrics: dict[str, Any]) -> None:
+        lines = [
+            f"[{platform}] DAILY SUMMARY",
+            f"as_of: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        ]
+        for k, v in metrics.items():
+            lines.append(f"{k}: {v}")
+        self.send("\n".join(lines), silent=True)
+
+    def notify_weekly_summary(self, platform: str, metrics: dict[str, Any]) -> None:
+        lines = [
+            f"[{platform}] WEEKLY SUMMARY",
+            f"as_of: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        ]
+        for k, v in metrics.items():
+            lines.append(f"{k}: {v}")
+        self.send("\n".join(lines), silent=True)

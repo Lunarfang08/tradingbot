@@ -29,6 +29,7 @@ from shared.telegram_notify import TelegramNotifier  # noqa: E402
 
 from quotex.browser_session import QuotexSession, credentials_from_env  # noqa: E402
 from quotex.executor import QuotexExecutor  # noqa: E402
+from quotex.feed import QuotexFeed  # noqa: E402
 from quotex.market_data import CandleStore, QuotexMarketData  # noqa: E402
 from quotex.martingale import Martingale  # noqa: E402
 
@@ -42,6 +43,15 @@ def build_notifier(shared: dict) -> TelegramNotifier:
         chat_id=os.getenv("TELEGRAM_CHAT_ID"),
         enabled=bool(tg.get("enabled", True)),
     )
+
+
+def _session_alive(session: QuotexSession | None) -> bool:
+    if session is None or session.page is None:
+        return False
+    try:
+        return session._looks_logged_in()
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def run_loop(
@@ -85,6 +95,13 @@ def run_loop(
         logger.info("Loaded candles for %s from %s", asset, candles_csv)
 
     session = None
+    feed: QuotexFeed | None = None
+    market = None
+    executor = None
+    reconnect_attempts = 0
+    max_reconnect = int(cfg.get("session", {}).get("max_reconnect_attempts", 5))
+    auto_reconnect = bool(cfg.get("session", {}).get("auto_reconnect", True))
+
     write_status(
         "quotex",
         state="starting",
@@ -93,17 +110,17 @@ def run_loop(
         skip_browser=skip_browser,
     )
     try:
-        market = None
-        executor = None
         if not skip_browser:
             email, password = credentials_from_env()
             session = QuotexSession(cfg, email, password)
             page = session.start()
             market = QuotexMarketData(page, cfg, store=store)
-            executor = QuotexExecutor(page, cfg)
+            feed = QuotexFeed(page, store=store)
+            feed.attach()
+            executor = QuotexExecutor(page, cfg, market_data=market, feed=feed)
             notify.notify_status(
                 "Quotex",
-                f"Session started (demo). dry_run={cfg.get('dry_run', True)}",
+                f"Session started (demo). dry_run={cfg.get('dry_run', True)} feed=on",
             )
         else:
             logger.info("skip_browser=True — signal/risk loop only")
@@ -125,12 +142,38 @@ def run_loop(
         )
 
         while True:
+            shared = load_shared()
+            risk.shared_cfg = shared
+            if shared.get("emergency_stop"):
+                logger.warning("emergency_stop — halting Quotex")
+                write_status("quotex", state="emergency_stop")
+                break
+
+            # Reconnect if session dropped
+            if session is not None and auto_reconnect and not _session_alive(session):
+                if reconnect_attempts >= max_reconnect:
+                    raise RuntimeError(f"Quotex reconnect exhausted ({max_reconnect})")
+                reconnect_attempts += 1
+                logger.warning("Session lost — reconnect attempt %s/%s", reconnect_attempts, max_reconnect)
+                page = session.reconnect()
+                market = QuotexMarketData(page, cfg, store=store)
+                if feed is None:
+                    feed = QuotexFeed(page, store=store)
+                else:
+                    feed.rebind(page)
+                feed.attach()
+                executor = QuotexExecutor(page, cfg, market_data=market, feed=feed)
+                notify.notify_status("Quotex", f"Reconnected attempt={reconnect_attempts}")
+
             for asset in assets:
+                if feed is not None:
+                    feed.poll_dom_fallback(asset)
+
                 df = store.get(asset, min_bars=min_candles)
                 if df is None:
                     logger.warning(
                         "No candle data for %s yet (need ≥%s bars). "
-                        "Pass --candles-csv for dry testing, or wire chart feed.",
+                        "Pass --candles-csv, or wait for WS/DOM feed.",
                         asset,
                         min_candles,
                     )
@@ -139,9 +182,11 @@ def run_loop(
                         state="waiting_candles",
                         asset=asset,
                         dry_run=bool(cfg.get("dry_run", True)),
+                        ws_frames=feed.ws_frame_count if feed else 0,
                     )
                     continue
 
+                reconnect_attempts = 0  # healthy data path
                 closed = df.iloc[:-1] if len(df) > min_candles else df
                 sig = evaluate(closed, cfg.get("strategy", {}), binary=True)
                 write_status(
@@ -168,7 +213,8 @@ def run_loop(
                 if market is not None:
                     market.select_asset(asset)
                     payout = market.read_payout_percent()
-                if payout is None and cfg.get("dry_run", True):
+                # Only invent payout in dry-run WITHOUT a live browser/feed
+                if payout is None and cfg.get("dry_run", True) and feed is None:
                     payout = 80.0
 
                 decision = risk.allow_trade(
@@ -206,7 +252,7 @@ def run_loop(
                         mode="skip_browser",
                     )
                 else:
-                    order = executor.place(sig.side.value, stake, expiry, payout=payout)
+                    order = executor.place(sig.side.value, stake, expiry, payout=payout, asset=asset)
                     notify.notify_entry(
                         "Quotex",
                         asset=asset,
@@ -216,7 +262,20 @@ def run_loop(
                         payout=payout,
                         dry_run=order.dry_run,
                         reason=sig.reason,
+                        entry_price=order.entry_price,
                     )
+                    if not order.dry_run and order.ok:
+                        order = executor.wait_settlement(expiry, order, asset=asset)
+                        if order.result in {"win", "loss"}:
+                            risk.record_result(order.pnl)
+                            mg.on_result(order.result == "win")
+                            notify.notify_exit(
+                                "Quotex",
+                                asset=asset,
+                                result=order.result,
+                                pnl=order.pnl,
+                                direction=sig.side.value,
+                            )
                     trade_log.log_trade(
                         asset=asset,
                         direction=sig.side.value,
@@ -227,7 +286,8 @@ def run_loop(
                         pnl=order.pnl,
                         reason=sig.reason,
                         bar_time=str(sig.bar_time),
-                        extra={"message": order.message},
+                        entry_price=order.entry_price,
+                        extra={"message": order.message, "trade_id": order.trade_id},
                     )
 
             if once:

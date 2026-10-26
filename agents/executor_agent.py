@@ -95,7 +95,13 @@ class ExecutorAgent:
         prev = getattr(self.quotex_executor, "dry_run", True)
         self.quotex_executor.dry_run = self.dry_run
         try:
-            order = self.quotex_executor.place(side, stake, expiry, payout=decision.context.get("payout"))
+            order = self.quotex_executor.place(
+                side,
+                stake,
+                expiry,
+                payout=decision.context.get("payout"),
+                asset=asset,
+            )
             return ExecutedOrder(
                 order.ok,
                 key,
@@ -105,7 +111,12 @@ class ExecutorAgent:
                 order.message,
                 expiry_at=expiry_at,
                 entry_price=order.entry_price,
-                raw={"message": order.message},
+                raw={
+                    "message": order.message,
+                    "trade_id": order.trade_id,
+                    "order_id": order.trade_id,
+                    "payout": decision.context.get("payout"),
+                },
             )
         finally:
             self.quotex_executor.dry_run = prev
@@ -158,13 +169,14 @@ class ExecutorAgent:
             if amount <= 0:
                 return ExecutedOrder(False, key, "BUY", 0, False, "zero_size")
 
+            from binance.exits import ExitLevels, place_protective_exits
+
             order = self.binance_exchange.create_market_buy_order(symbol, amount)
             filled = float(order.get("filled") or amount)
             avg = float(order.get("average") or price)
             stop = avg * (1 - sl_pct)
             take = avg * (1 + tp_pct)
-            tp_id = None
-            # Use free base after fill (fees/dust) so TP is not rejected
+            # Use free base after fill (fees/dust) so exits are not rejected
             try:
                 base = symbol.split("/")[0]
                 bal2 = self.binance_exchange.fetch_balance()
@@ -174,13 +186,14 @@ class ExecutorAgent:
                 )
             except Exception:  # noqa: BLE001
                 sell_amt = filled
-            try:
-                if sell_amt > 0:
-                    tp = self.binance_exchange.create_order(symbol, "limit", "sell", sell_amt, take)
-                    tp_id = tp.get("id")
-                    filled = sell_amt
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Binance TP order failed: %s", exc)
+            placed = place_protective_exits(
+                self.binance_exchange,
+                symbol,
+                sell_amt,
+                ExitLevels(stop=stop, take=take),
+                {"orders": self.platform_cfg.get("orders") or {"exit_type": "stop_limit"}, "exits": exits},
+            )
+            filled = sell_amt if sell_amt > 0 else filled
 
             return ExecutedOrder(
                 True,
@@ -193,7 +206,10 @@ class ExecutorAgent:
                 entry_price=avg,
                 raw={
                     "id": order.get("id"),
-                    "tp_id": tp_id,
+                    "tp_id": placed.tp_id,
+                    "sl_id": placed.sl_id,
+                    "oco_id": placed.oco_id,
+                    "exit_mode": placed.mode,
                     "amount": filled,
                     "stop": stop,
                     "take": take,

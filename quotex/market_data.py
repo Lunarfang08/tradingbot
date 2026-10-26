@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from pathlib import Path
 from typing import Any
 
@@ -89,25 +90,312 @@ class QuotexMarketData:
             logger.debug("payout read failed: %s", exc)
             return None
 
-    def select_asset(self, asset: str) -> bool:
-        """Best-effort asset selection via search box. Returns False if UI not found."""
-        search = self.selectors.get("asset_search", 'input[type="search"]')
+    @staticmethod
+    def _asset_labels(asset: str) -> list[str]:
+        """Quotex UI shows EUR/USD; config often uses EURUSD."""
+        raw = str(asset).strip().upper().replace(" ", "")
+        compact = raw.replace("/", "").replace("_", "").replace("-", "")
+        labels = [raw, compact]
+        if len(compact) == 6 and compact.isalpha():
+            labels.append(f"{compact[:3]}/{compact[3:]}")
+        # de-dupe preserve order
+        seen: set[str] = set()
+        out: list[str] = []
+        for x in labels:
+            if x and x not in seen:
+                seen.add(x)
+                out.append(x)
+        return out
+
+    def detect_active_asset(self) -> str | None:
+        """Best-effort read of the pair currently shown on the trade chart (e.g. EUR/USD)."""
         try:
-            box = self.page.locator(search)
-            if box.count() == 0:
-                logger.warning("Asset search box not found — select %s manually", asset)
-                return False
-            box.first.click()
-            box.first.fill(asset)
-            self.page.wait_for_timeout(800)
-            # click first result containing asset name
-            result = self.page.locator(f"text={asset}").first
-            result.click(timeout=5000)
-            self.page.wait_for_timeout(1000)
+            raw = self.page.evaluate(
+                """() => {
+                  const re = /\\b([A-Z]{3}\\s*\\/\\s*[A-Z]{3})\\b/;
+                  const nodes = document.querySelectorAll(
+                    '[class*="tab"], [class*="asset"], [class*="symbol"], [class*="pair"], header, nav'
+                  );
+                  for (const n of nodes) {
+                    const t = (n.innerText || '').toUpperCase();
+                    const m = t.match(re);
+                    if (m) return m[1].replace(/\\s+/g, '');
+                  }
+                  const body = (document.body.innerText || '').slice(0, 1500).toUpperCase();
+                  const m2 = body.match(re);
+                  return m2 ? m2[1].replace(/\\s+/g, '') : null;
+                }"""
+            )
+            if not raw:
+                return None
+            return str(raw).replace("/", "").replace(" ", "").upper()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _slash_label(self, asset: str) -> str:
+        labels = self._asset_labels(asset)
+        for lab in labels:
+            if "/" in lab:
+                return lab
+        compact = str(asset).replace("/", "").upper()
+        if len(compact) == 6:
+            return f"{compact[:3]}/{compact[3:]}"
+        return str(asset)
+
+    def _looks_like_trade_control_input(self, cand) -> bool:
+        """Skip expiry / stake boxes (e.g. value 00:01:00)."""
+        try:
+            val = (cand.input_value(timeout=300) or "").strip()
+            ph = (cand.get_attribute("placeholder") or "").strip().lower()
+            cls = (cand.get_attribute("class") or "").lower()
+            if re.search(r"\d{2}:\d{2}", val) or re.search(r"\d{2}:\d{2}", ph):
+                return True
+            if "investment" in cls or "amount" in cls or "time" in cls or "expiration" in cls:
+                return True
+            if ph in {"00:00:30", "00:01:00"} or val.replace(" ", "").isdigit():
+                # stake often pure digits; still skip bare amount field when class says investment
+                if "input-control" in cls and ("opacity" in cls or re.search(r"\d{2}:\d{2}", ph)):
+                    return True
+        except Exception:  # noqa: BLE001
             return True
+        return False
+
+    def _click_open_tab(self, slash: str) -> bool:
+        """Click an already-open Quotex pair tab (EUR/USD chip), if present."""
+        try:
+            hit = self.page.evaluate(
+                """(slash) => {
+                  const want = String(slash).replace(/\\s+/g, '').toUpperCase();
+                  const els = [...document.querySelectorAll('div, span, button, a, li')];
+                  for (const el of els) {
+                    const raw = (el.innerText || '').trim();
+                    if (!raw || raw.length > 24) continue;
+                    const t = raw.replace(/\\s+/g, '').toUpperCase();
+                    // Exact pair tab, optional payout suffix like EUR/USD\\n85%
+                    const head = t.split(/[\\n|]/)[0];
+                    if (head === want || head.startsWith(want)) {
+                      el.click();
+                      return raw;
+                    }
+                  }
+                  return null;
+                }""",
+                slash,
+            )
+            if hit:
+                self.page.wait_for_timeout(600)
+                logger.info("Clicked open tab %s", hit)
+                return True
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("tab click: %s", exc)
+        return False
+
+    def ensure_asset_tabs(self, assets: list[str]) -> dict[str, bool]:
+        """Open each configured pair as a Quotex chart tab (best-effort)."""
+        results: dict[str, bool] = {}
+        for asset in assets:
+            ok = self.select_asset(asset)
+            results[str(asset)] = bool(ok)
+            logger.info("Asset tab ensure %s → %s", asset, "OK" if ok else "FAIL")
+            self.page.wait_for_timeout(500)
+        return results
+
+    def select_asset(self, asset: str) -> bool:
+        """Open Quotex asset picker and select pair. Returns False if UI not found."""
+        labels = self._asset_labels(asset)
+        want = str(asset).replace("/", "").replace(" ", "").upper()
+        slash = self._slash_label(asset)
+
+        try:
+            active = self.detect_active_asset()
+            if active and active == want:
+                logger.info("Already on %s", slash)
+                return True
+
+            # Prefer switching an already-open tab before opening the Assets modal
+            if self._click_open_tab(slash):
+                active_tab = self.detect_active_asset()
+                if active_tab == want:
+                    return True
+
+            # Open asset catalog: + button / Assets (do NOT click a random other pair tab)
+            opened = self.page.evaluate(
+                """() => {
+                  const clickable = [...document.querySelectorAll('button, a, div, span')];
+                  const prefer = clickable.find(el => {
+                    const t = (el.innerText || '').trim();
+                    const c = (el.className || '').toString().toLowerCase();
+                    if (t === '+' || t === '＋') return true;
+                    if (/^assets?$/i.test(t)) return true;
+                    if (c.includes('asset') && (c.includes('add') || c.includes('plus') || c.includes('search'))) return true;
+                    if (c.includes('asset') && c.includes('select')) return true;
+                    return false;
+                  });
+                  if (prefer) { prefer.click(); return 'plus'; }
+                  return null;
+                }"""
+            )
+            self.page.wait_for_timeout(700)
+            # Fallback: click current pair header to open "Select trade pair"
+            if not opened:
+                opened = self.page.evaluate(
+                    """() => {
+                      const re = /^[A-Z]{3}\\s*\\/\\s*[A-Z]{3}/;
+                      const els = [...document.querySelectorAll('div, span, button')];
+                      const cur = els.find(el => {
+                        const t = (el.innerText || '').trim();
+                        return re.test(t) && t.length < 20;
+                      });
+                      if (cur) { cur.click(); return 'header'; }
+                      return null;
+                    }"""
+                )
+                self.page.wait_for_timeout(700)
+
+            # Search inputs only — never generic expiry/stake text fields
+            search_sels = [
+                self.selectors.get("asset_search", ""),
+                'input[placeholder*="Search" i]',
+                'input[placeholder*="Asset" i]',
+                'input[placeholder*="Currency" i]',
+                'input[type="search"]',
+                '[class*="assets"] input[type="text"]',
+                '[class*="search"] input',
+                ".assets-modal input",
+                "[class*='modal'] input[type='text']",
+            ]
+            box = None
+            for sel in search_sels:
+                if not sel:
+                    continue
+                try:
+                    loc = self.page.locator(sel)
+                    n = min(loc.count(), 8)
+                    for i in range(n):
+                        cand = loc.nth(i)
+                        if not cand.is_visible(timeout=300):
+                            continue
+                        if self._looks_like_trade_control_input(cand):
+                            continue
+                        box = cand
+                        break
+                    if box is not None:
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+
+            if box is not None:
+                try:
+                    box.click(timeout=2000, force=True)
+                    box.fill("")
+                    box.fill(slash)
+                    self.page.wait_for_timeout(900)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("asset search fill failed: %s", exc)
+
+            # Click result row (force — overlays are common on Quotex)
+            for lab in (slash, *labels):
+                try:
+                    result = self.page.get_by_text(lab, exact=False)
+                    n = min(result.count(), 6)
+                    for i in range(n):
+                        el = result.nth(i)
+                        try:
+                            txt = (el.inner_text(timeout=400) or "").strip()
+                        except Exception:  # noqa: BLE001
+                            continue
+                        if want not in txt.upper().replace("/", "").replace(" ", ""):
+                            continue
+                        # Avoid Buy/Sell / huge panels
+                        if len(txt) > 40:
+                            continue
+                        el.click(timeout=3000, force=True)
+                        self.page.wait_for_timeout(1000)
+                        active2 = self.detect_active_asset()
+                        if active2 == want or active2 is None:
+                            logger.info("Selected Quotex asset %s (open=%s)", lab, opened)
+                            return True
+                except Exception:  # noqa: BLE001
+                    continue
+
+            # Manual assist: if user already switched the chart, accept it
+            active3 = self.detect_active_asset()
+            if active3 == want:
+                logger.info("Detected manual switch to %s", slash)
+                return True
+
+            # Throttle: same asset warning at most once per 3 minutes
+            bucket = int(time.time() // 180)
+            key = f"_warn_{want}"
+            if getattr(self, key, None) != bucket:
+                setattr(self, key, bucket)
+                logger.warning(
+                    "Could not select %s automatically — retrying Assets → %s",
+                    asset,
+                    slash,
+                )
+            return False
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not select asset %s: %s", asset, exc)
             return False
 
     def candles(self, asset: str, min_bars: int = 50) -> pd.DataFrame | None:
         return self.store.get(asset, min_bars=min_bars)
+
+    def read_current_price(self) -> float | None:
+        """Best-effort last price from the Quotex trading UI."""
+        selectors = [
+            self.selectors.get("price_label", ""),
+            ".current-price",
+            ".chart-price",
+            "[class*='currentPrice']",
+            "[class*='price-value']",
+            ".value__val",
+        ]
+        for sel in selectors:
+            if not sel:
+                continue
+            try:
+                loc = self.page.locator(sel)
+                if loc.count() == 0:
+                    continue
+                text = loc.first.inner_text(timeout=1500)
+                m = re.search(r"(\d+[.,]\d+)", text.replace(" ", ""))
+                if m:
+                    return float(m.group(1).replace(",", "."))
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("price read %s failed: %s", sel, exc)
+        return None
+
+    def set_expiry(self, expiry: str) -> bool:
+        """Best-effort expiry selection (1m / 2m / 5m). Returns True if UI reacted."""
+        label = str(expiry).strip().lower()
+        # Map to common UI labels
+        aliases = {
+            "1m": ["1m", "1 min", "60", "M1"],
+            "2m": ["2m", "2 min", "120", "M2"],
+            "5m": ["5m", "5 min", "300", "M5"],
+        }
+        candidates = aliases.get(label, [expiry])
+        expiry_sel = self.selectors.get("expiry_control", ".section-deal__time, [class*='time-frame'], [class*='expiration']")
+        try:
+            ctrl = self.page.locator(expiry_sel)
+            if ctrl.count() > 0:
+                ctrl.first.click(timeout=2000)
+                self.page.wait_for_timeout(300)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("expiry control click: %s", exc)
+        for cand in candidates:
+            try:
+                opt = self.page.locator(f"text={cand}")
+                if opt.count() == 0:
+                    continue
+                opt.first.click(timeout=2000)
+                self.page.wait_for_timeout(400)
+                logger.info("Selected expiry ~%s", cand)
+                return True
+            except Exception:  # noqa: BLE001
+                continue
+        logger.warning("Could not set expiry %s via UI — using platform default", expiry)
+        return False
+

@@ -18,9 +18,19 @@ logs/*
 !logs/.gitkeep
 reports/*
 !reports/.gitkeep
+!reports/quotex/
+!reports/exness/
+!reports/binance/
+reports/quotex/*
+reports/exness/*
+reports/binance/*
+!reports/quotex/.gitkeep
+!reports/exness/.gitkeep
+!reports/binance/.gitkeep
 data/*
 !data/.gitkeep
 !data/sample_*.csv
+!data/news_calendar.csv
 
 # Editor / OS
 .DS_Store

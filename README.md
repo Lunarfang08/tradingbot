@@ -4,13 +4,63 @@ Quotex (binary), Exness (MT5), and Binance Spot bots + a local monitoring dashbo
 
 ## Safety (read this)
 
-- **Demo / testnet only** until you explicitly say live is allowed.
-- `config/shared.yaml` → `allow_live_trading: false` (hard lock)
-- Quotex → `account_mode: demo`, `dry_run: true`
-- Binance → `use_testnet: true`
-- `trading_enabled: false` (no live order placement until you flip it for **demo**)
+- **Demo / testnet only** until the Project Owner authorizes live.
+- `config/shared.yaml` → `allow_live_trading: false` (hard lock — never flip without authorization)
+- Quotex → `account_mode: demo`
+- Binance → demo / testnet keys only
+- Set `trading_enabled: true` only when you intentionally want **demo** order placement
 
-Real/live mode is blocked in code. Do not change `allow_live_trading` until the Project Owner authorizes it.
+## Architecture
+
+Primary path is the **Sentinel Desk** (`agents/orchestrator.py`): math agents vote, an optional LLM may only veto, then risk gates decide whether Executor places a demo/testnet order. Settlement feeds the ledger, learner, and dashboard.
+
+```mermaid
+flowchart TB
+  subgraph inputs [Market inputs]
+    QX[Quotex demo Playwright WS or CSV replay]
+    BN[Binance Spot demo or testnet]
+    EX[Exness MT5 EA separate process]
+  end
+
+  subgraph desk [Sentinel Desk]
+    MS[MarketSentinel regime and session]
+    SC[SignalCouncil RSI EMA BB MTF votes]
+    RW[RiskWarden limits careful mode]
+    LLM[LLM Oracle veto only]
+    CG[ConfidenceGate min confidence]
+    EXA[ExecutorAgent place or dry-run]
+    TW[TradeWatcher settle win or loss]
+    LR[Learner update weights]
+    MS --> SC --> RW
+    SC --> LLM
+    RW --> CG
+    LLM --> CG
+    CG -->|approved| EXA
+    CG -->|rejected| LOG
+    EXA --> TW
+    TW --> LR
+    TW --> LOG[Ledger logs Telegram]
+  end
+
+  subgraph shared [Shared layer]
+    CFG[config YAML + .env]
+    SAFE[Safety locks emergency stop]
+    IND[Indicators signals risk]
+    DASH[Dashboard localhost 8787]
+  end
+
+  QX --> MS
+  BN --> MS
+  CFG --> desk
+  SAFE --> RW
+  IND --> SC
+  LOG --> DASH
+  EX --> IND
+```
+
+**Flow in short:** candles → regime + signal votes → risk / careful mode → confidence gate (+ optional LLM veto) → execute → settle → learn → dashboard / Telegram.
+
+Exness runs as an MT5 Expert Advisor (same RSI+EMA idea, own risk filters). Details: [docs/SENTINEL_DESK.md](docs/SENTINEL_DESK.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Docs
 
@@ -21,6 +71,9 @@ Real/live mode is blocked in code. Do not change `allow_live_trading` until the 
 | [docs/ACCURACY_PROTOCOL.md](docs/ACCURACY_PROTOCOL.md) | >95% acceptance |
 | [docs/ACCESS_CHECKLIST.md](docs/ACCESS_CHECKLIST.md) | Credentials status |
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Build architecture |
+| [docs/SENTINEL_DESK.md](docs/SENTINEL_DESK.md) | Agents detail |
+| [docs/VPS.md](docs/VPS.md) | VPS notes |
+| [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common failures |
 
 ## One-time setup
 
@@ -32,134 +85,53 @@ pip install -r requirements.txt
 playwright install chromium
 ```
 
-Credentials are already in local `.env` (never commit that file).
+Put secrets in local `.env` (never commit). Still needed later: `EXNESS_MT5_SERVER=...`.
 
-Still needed later: **Exness MT5 server name** in `.env` → `EXNESS_MT5_SERVER=...`
+## How to run
 
-## Sentinel Desk (multi-agent) — recommended
-
-Hybrid desk: MarketSentinel + SignalCouncil + RiskWarden + ConfidenceGate + veto-only LLM Oracle + Executor + TradeWatcher + Learner (online after each trade + offline `--learn`). After losses, careful mode raises the confidence bar, cuts stake, and pauses briefly.
+Open two terminals from the project folder. Always activate the venv first:
 
 ```bash
 source .venv/bin/activate
-
-# Dashboard
-python -m dashboard.app
-# → http://127.0.0.1:8787  (see "Sentinel Desk" panel)
-
-# Quotex demo desk on replay CSV (dry-run, no real orders)
-python -m agents.orchestrator --platform quotex \
-  --replay data/sample_eurusd_1m.csv --once
-
-# Continuous dry loop
-python -m agents.orchestrator --platform quotex \
-  --replay data/sample_eurusd_1m.csv
-
-# Binance TESTNET desk (dry-run)
-python -m agents.orchestrator --platform binance --once
-
-# Calibrate min_confidence + Stage A report
-python scripts/calibrate_sentinel.py --csv data/sample_eurusd_1m.csv --write-weights
-
-# Offline learner (full recompute; online learning also runs during trading)
-python -m agents.orchestrator --platform quotex --learn
 ```
 
-Optional LLM veto (does **not** force trades): set `LLM_PROVIDER=groq` and `GROQ_API_KEY=...` in `.env`.
+### Terminal 1 — Dashboard
 
-Demo orders later (still not real money): set `trading_enabled: true` in `config/shared.yaml`, then:
+```bash
+python -m dashboard.app
+```
+
+Open **http://127.0.0.1:8787**
+
+### Terminal 2 — Sentinel Desk (recommended)
+
+**Quotex dry-run** (CSV replay, no orders):
+
+```bash
+python -m agents.orchestrator --platform quotex \
+  --replay data/sample_eurusd_1m.csv
+```
+
+**Binance dry-run** (demo / testnet feed, no orders unless you enable demo trading):
+
+```bash
+python -m agents.orchestrator --platform binance
+```
+
+**Quotex demo orders** (still not real money — keep `allow_live_trading: false`, set `trading_enabled: true` in `config/shared.yaml`):
 
 ```bash
 python -m agents.orchestrator --platform quotex --live-demo
 ```
 
-`allow_live_trading` stays **false** until you explicitly authorize live.
+### Exness EA (MT5)
 
-## How to start (legacy single-bot)
-
-Open **two terminals** from the project folder.
-
-### Terminal 1 — Dashboard (monitor P/L, loss, modes)
-
-```bash
-cd tradingbot
-source .venv/bin/activate
-python -m dashboard.app
-```
-
-Open: **http://127.0.0.1:8787**
-
-Shows net P/L, total loss, win rate, recent trades, Sentinel Desk votes, and safety locks.
-
-### Terminal 2 — Quotex bot (demo, dry-run by default)
-
-```bash
-cd tradingbot
-source .venv/bin/activate
-
-# Safe signal test (no browser, no orders)
-python quotex/main.py --skip-browser --once \
-  --candles-csv data/sample_eurusd_1m.csv --candles-asset EURUSD
-
-# Open Quotex demo login in Playwright (still dry-run — logs only)
-python quotex/main.py --once --candles-csv data/sample_eurusd_1m.csv
-```
-
-### Optional checks
-
-```bash
-source .venv/bin/activate
-pytest -q
-python scripts/verify_binance_testnet.py
-python binance/main.py --once          # Binance TESTNET dry-run
-python quotex/backtest.py --csv data/sample_eurusd_1m.csv --asset EURUSD
-```
-
-### Exness EA
-
-1. Log into MT5 **demo** account `474791783` (add server name when you have it).
-2. Copy `exness/*.mq5` + `exness/*.mqh` into MT5 `Experts`.
-3. Compile `RaflayExnessEA.mq5` and attach to EURUSD M15 **demo** chart only.
-
-## Enabling demo orders later (still NOT real)
-
-Only when you ask:
-
-1. Keep `allow_live_trading: false`
-2. Set `trading_enabled: true` in `config/shared.yaml`
-3. Set `dry_run: false` in `config/quotex.yaml` **or** run with `--live-orders --force-enable`
-
-That places **demo** trades only. Real remains blocked.
+1. Log into MT5 **demo** account.
+2. Copy `exness/*.mq5` + `exness/*.mqh` into MT5 Experts; copy `data/news_calendar.csv` into `MQL5/Files/`.
+3. Compile `RaflayExnessEA.mq5` and attach to EURUSD M15 **demo** only.
 
 ## Contract anchors
 
 - Owner: Sara Farooq (RAFLAY / DELOVINA)
 - Deadline: **20 January 2027, before 12:00**
-- Quotex acceptance: accuracy **> 95%** under `docs/ACCURACY_PROTOCOL.md`
-
-
-
-
-
-
-How to start
-Terminal 1 — Dashboard
-
-
-cd tradingbot
-source .venv/bin/activate
-python -m dashboard.app
-Open: http://127.0.0.1:8787
-
-Terminal 2 — Quotex (safe dry-run)
-
-
-cd tradingbot
-source .venv/bin/activate
-python quotex/main.py --skip-browser --once \
-  --candles-csv data/sample_eurusd_1m.csv --candles-asset EURUSD
-Optional — Binance testnet dry-run
-
-
-python binance/main.py --once
-No real trades will run unless you change allow_live_trading and tell me to enable live.
+- Quotex acceptance: accuracy **> 95%** under [docs/ACCURACY_PROTOCOL.md](docs/ACCURACY_PROTOCOL.md)

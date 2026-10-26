@@ -25,7 +25,7 @@ exits:
 
 orders:
   entry_type: market  # market | limit
-  exit_type: stop_limit
+  exit_type: oco  # oco | stop_limit — OCO preferred; falls back to separate TP+SL
 
 strategy:
   rsi_period: 14

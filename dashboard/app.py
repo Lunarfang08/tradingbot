@@ -40,14 +40,10 @@ def agents():
 @app.post("/api/emergency-stop")
 def emergency_stop():
     """Flip emergency_stop in shared.yaml (does not place/cancel exchange orders)."""
-    import yaml
+    from shared.emergency import set_emergency_stop
 
-    path = ROOT / "config" / "shared.yaml"
-    data = load_shared()
-    data["emergency_stop"] = True
-    data["trading_enabled"] = False
-    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
-    return {"ok": True, "emergency_stop": True}
+    data = set_emergency_stop(stop=True, disable_trading=True)
+    return {"ok": True, "emergency_stop": True, "trading_enabled": data.get("trading_enabled")}
 
 
 def main() -> None:
