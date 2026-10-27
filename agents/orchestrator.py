@@ -425,10 +425,10 @@ class Desk:
             "decision_id": decision_id,
         }
 
-        if not decision.approved or council.side == Side.FLAT:
+        if not decision.approved or decision.side == Side.FLAT:
             return result
         # Binance Spot v1 is long-only — never send SELL entries to the exchange
-        if self.platform == "binance" and council.side in {Side.SELL, Side.PUT}:
+        if self.platform == "binance" and decision.side in {Side.SELL, Side.PUT}:
             result["status"] = "spot_long_only_skip"
             result["reason"] = "spot_long_only_skip"
             return result
@@ -445,27 +445,6 @@ class Desk:
             result["status"] = "duplicate_bar"
             return result
         self._seen.add(bar_key)
-
-        # DEMO SMOKE: force alternate CALL/PUT so Sell wiring is verified on Quotex demo
-        smoke = (self.platform_cfg.get("demo_smoke") or {}) if self.platform == "quotex" else {}
-        if (
-            self.platform == "quotex"
-            and not self.dry_run
-            and str(self.platform_cfg.get("account_mode", "demo")).lower() == "demo"
-            and bool(smoke.get("alternate_sides", False))
-        ):
-            last = getattr(self, "_qx_last_placed_side", None)
-            want = Side.PUT if last != Side.PUT else Side.CALL
-            if decision.side != want:
-                logger.info(
-                    "DEMO SMOKE alternate_sides: flipping %s → %s (verify Buy AND Sell)",
-                    decision.side.value,
-                    want.value,
-                )
-                decision.side = want
-                result["side"] = want.value
-                result["reason"] = f"{decision.reason}+smoke_alt_{want.value}"
-            self._qx_last_placed_side = want
 
         order = self.executor.execute(
             asset,
@@ -692,7 +671,28 @@ class Desk:
                     except Exception:  # noqa: BLE001
                         pass
 
-                for asset in self.assets:
+                step_assets = list(self.assets)
+                # Stick-to-chart: only evaluate the open pair (others would stay at 0 bars forever)
+                if (
+                    self.platform == "quotex"
+                    and self.quotex_market is not None
+                    and not self.replay_csv
+                    and bool((self.platform_cfg.get("loop") or {}).get("stick_to_active_chart", True))
+                ):
+                    try:
+                        active_sym = self.quotex_market.detect_active_asset()
+                    except Exception:  # noqa: BLE001
+                        active_sym = None
+                    if active_sym:
+                        focused = [
+                            a
+                            for a in self.assets
+                            if str(a).replace("/", "").upper() == active_sym
+                        ]
+                        if focused:
+                            step_assets = focused
+
+                for asset in step_assets:
                     try:
                         out = self.step_asset(asset)
                         logger.info(

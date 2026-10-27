@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Learner:
     def __init__(self, agents_cfg: dict, ledger: Ledger | None = None):
+        self.agents_cfg = agents_cfg
         self.cfg = agents_cfg.get("learner", {})
         self.ledger = ledger or Ledger()
         self.weights_path = ROOT / self.cfg.get("weights_path", "config/weights.yaml")
@@ -164,21 +165,34 @@ class Learner:
         if not scores:
             return {"updated": False, "reason": "no_vote_joins", "samples": len(settled), "mode": reason}
 
-        total = sum(scores.values())
+        total = sum(scores.values()) or 1.0
         weights = {k: round(v / total, 4) for k, v in scores.items()}
+        # Never drop configured voters (prevents CALL-only collapse when one voter dominates)
+        defaults = self.agents_cfg.get("voters") or {}
+        if defaults:
+            for k, raw in defaults.items():
+                base = float(raw.get("weight", 0.25) if isinstance(raw, dict) else raw)
+                learned = float(weights.get(k, 0.0))
+                # Floor each voter at half its configured weight so the council stays multi-sided
+                weights[k] = max(learned, base * 0.5)
+            t2 = sum(weights.values()) or 1.0
+            weights = {k: round(v / t2, 4) for k, v in weights.items()}
 
         wins = sum(1 for r in settled if str(r["result"]).lower() == "win")
         acc = wins / len(settled) * 100
         target = float(self.cfg.get("target_accuracy", 95.0))
         current = self._load_weights()
+        floor = float(self.cfg.get("online_min_conf_floor", 0.40))
+        ceiling = float(self.cfg.get("online_min_conf_ceiling", 0.92))
         if min_conf_override is not None:
             min_conf = float(min_conf_override)
         else:
             min_conf = float(current.get("min_confidence", 0.80))
             if acc < target:
-                min_conf = min(0.95, min_conf + 0.02)
+                min_conf = min(ceiling, min_conf + 0.02)
             elif acc > target + 2 and len(settled) < int(self.cfg.get("min_trades_per_14d", 100)):
-                min_conf = max(0.55, min_conf - 0.02)
+                min_conf = max(floor, min_conf - 0.02)
+        min_conf = max(floor, min(ceiling, min_conf))
 
         version = int(current.get("version", 1)) + 1
         payload = {

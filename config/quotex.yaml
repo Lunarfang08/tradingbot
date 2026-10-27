@@ -1,27 +1,22 @@
 account_mode: demo  # demo | real (real requires owner authorization)
 integration: playwright  # playwright | unofficial_api
-dry_run: true  # log signals without placing trades until ready
+dry_run: true  # --live-demo overrides this for actual demo clicks
 
 # Quotex web base URL (match the domain you use in the browser)
 base_url: https://quotex.com/en/sign-in
 # After login the trade UI is typically /en/demo-trade
 
-# Demo smoke: one focus pair — avoids constant EUR↔GBP tab switching.
-# (Quotex has tabs, not a true dual-chart split; stay on one chart while testing.)
+# Requirements default assets (EUR/USD, GBP/USD)
 assets:
+  - EURUSD
   - GBPUSD
-
-# DEMO ONLY: when an order is approved, alternate Buy(CALL) / Sell(PUT) so Sell is verified.
-# Set false after smoke test — real strategy should decide side.
-demo_smoke:
-  alternate_sides: true
 
 timeframe: 1m
 expiry: 1m  # 1m | 2m | 5m
 
 stake:
   mode: fixed  # fixed | percent
-  fixed_amount: 1.0  # demo only; keep ≤ demo balance
+  fixed_amount: 2.0  # requirements default $2
   percent_of_balance: 1.0
 
 payout_filter:
@@ -31,8 +26,7 @@ payout_filter:
 strategy:
   rsi_period: 14
   rsi_oversold: 30
-  # DEMO SMOKE: slightly easier PUT (was 70); raise back after Sell verified
-  rsi_overbought: 65
+  rsi_overbought: 70
   rsi_lookback_bars: 12
   bollinger_lookback_bars: 12
   ema_fast: 9
@@ -76,7 +70,6 @@ selectors:
 
 loop:
   poll_seconds: 15
-  # DEMO TEST: 10 bars (~10 min DOM warmup). Raise back to 60 for Stage B / production.
-  min_candles: 10
-  # Do not flip assets every poll — scrape/trade the chart that is already open
+  min_candles: 60
+  # Scrape/trade the open chart; select asset only when placing (avoids tab thrash)
   stick_to_active_chart: true
