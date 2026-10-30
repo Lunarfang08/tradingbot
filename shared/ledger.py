@@ -193,13 +193,52 @@ class Ledger:
                 ),
             )
 
-    def list_open_trades(self, platform: str | None = None) -> list[dict[str, Any]]:
+    def list_open_trades(
+        self,
+        platform: str | None = None,
+        *,
+        exclude_dry_run: bool = False,
+    ) -> list[dict[str, Any]]:
         with self._connect() as conn:
             if platform:
                 rows = conn.execute("SELECT * FROM open_trades WHERE platform = ?", (platform,)).fetchall()
             else:
                 rows = conn.execute("SELECT * FROM open_trades").fetchall()
-            return [dict(r) for r in rows]
+            out = [dict(r) for r in rows]
+        if not exclude_dry_run:
+            return out
+        filtered: list[dict[str, Any]] = []
+        for r in out:
+            meta = r.get("meta_json") or "{}"
+            try:
+                meta_d = json.loads(meta) if isinstance(meta, str) else (meta or {})
+            except json.JSONDecodeError:
+                meta_d = {}
+            if meta_d.get("dry_run"):
+                continue
+            filtered.append(r)
+        return filtered
+
+    def purge_dry_run_opens(self, platform: str | None = None) -> int:
+        """Remove dry-run ghost rows from open_trades (and mark matching trades invalid)."""
+        opens = self.list_open_trades(platform)
+        removed = 0
+        for r in opens:
+            meta = r.get("meta_json") or "{}"
+            try:
+                meta_d = json.loads(meta) if isinstance(meta, str) else (meta or {})
+            except json.JSONDecodeError:
+                meta_d = {}
+            if not meta_d.get("dry_run"):
+                continue
+            key = r["idempotency_key"]
+            self.update_trade_result(key, "invalid", 0.0)
+            removed += 1
+        return removed
+
+    def close_open_trade(self, idempotency_key: str) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM open_trades WHERE idempotency_key = ?", (idempotency_key,))
 
     def recent_decisions(self, limit: int = 50, platform: str | None = None) -> list[dict[str, Any]]:
         with self._connect() as conn:

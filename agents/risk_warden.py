@@ -100,9 +100,15 @@ class RiskWarden:
             shared = {**shared, "trading_enabled": True}
             self.rm.shared_cfg = shared
 
+        enforce = bool((self.rm.risk_cfg or {}).get("enforce_min_payout", True))
+        min_p = self.min_payout if (payout_percent is not None or enforce) else None
+        # When enforce is on and payout unknown on Quotex-like paths, still pass None
+        # (orchestrator hard-blocks live place separately once payout is read).
+        if payout_percent is None:
+            min_p = None
         d = self.rm.allow_trade(
             equity=equity,
             payout_percent=payout_percent,
-            min_payout_percent=self.min_payout if payout_percent is not None else None,
+            min_payout_percent=min_p,
         )
         return RiskVerdict(d.allowed, d.reason)

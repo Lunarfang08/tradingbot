@@ -25,7 +25,8 @@ exits:
 
 orders:
   entry_type: market  # market | limit
-  exit_type: oco  # oco | stop_limit — OCO preferred; falls back to separate TP+SL
+  # OCO preferred; demo Spot often rejects OCO → SL-only + TradeWatcher TP
+  exit_type: oco
 
 strategy:
   rsi_period: 14

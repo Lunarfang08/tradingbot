@@ -26,25 +26,121 @@ class QuotexSession:
         self.page: Page | None = None
         self.selectors = cfg.get("selectors", {})
         self.session_cfg = cfg.get("session", {})
+        self._persistent = False
+        self._cdp = False
 
     def start(self) -> Page:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         self._pw = sync_playwright().start()
         headless = bool(self.session_cfg.get("headless", False))
         slow_mo = int(self.session_cfg.get("slow_mo_ms", 0))
-        self.browser = self._pw.chromium.launch(headless=headless, slow_mo=slow_mo)
-        if STATE_FILE.exists():
-            self.context = self.browser.new_context(storage_state=str(STATE_FILE))
-            logger.info("Restored Quotex browser storage state")
+        timeout = int(self.session_cfg.get("navigation_timeout_ms", 60000))
+
+        # Preferred: attach to Chrome you already opened + signed into (no new captcha browser).
+        cdp_url = str(self.session_cfg.get("cdp_url") or "").strip()
+        use_cdp = bool(self.session_cfg.get("connect_cdp", False)) or bool(cdp_url)
+        if use_cdp:
+            endpoint = cdp_url or "http://127.0.0.1:9222"
+            logger.info("Connecting to existing Chrome via CDP %s", endpoint)
+            try:
+                self.browser = self._pw.chromium.connect_over_cdp(endpoint)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"Cannot connect to Chrome at {endpoint}. "
+                    "Start Chrome with remote debugging first "
+                    "(scripts/start_quotex_chrome.sh), sign in to Quotex demo, then re-run."
+                ) from exc
+            self._cdp = True
+            self._persistent = True
+            self.context = self.browser.contexts[0] if self.browser.contexts else self.browser.new_context()
+            self.context.set_default_timeout(timeout)
+            # Prefer an already-open Quotex tab
+            self.page = None
+            for p in self.context.pages:
+                try:
+                    u = (p.url or "").lower()
+                    if "quotex.com" in u or "qxbroker.com" in u:
+                        self.page = p
+                        break
+                except Exception:  # noqa: BLE001
+                    continue
+            if self.page is None:
+                self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
         else:
-            self.context = self.browser.new_context()
-        self.context.set_default_timeout(int(self.session_cfg.get("navigation_timeout_ms", 60000)))
-        self.page = self.context.new_page()
+            # Optional: launch installed Google Chrome with a profile directory.
+            use_chrome = bool(self.session_cfg.get("use_system_chrome", False))
+            user_data = str(self.session_cfg.get("chrome_user_data_dir") or "").strip()
+            if use_chrome and user_data:
+                profile_dir = str(self.session_cfg.get("chrome_profile_directory") or "Default")
+                data_path = Path(user_data).expanduser()
+                if not data_path.exists():
+                    raise RuntimeError(f"Chrome user data dir not found: {data_path}")
+                logger.info(
+                    "Launching system Chrome profile=%s user_data=%s "
+                    "(close ALL Chrome windows first)",
+                    profile_dir,
+                    data_path,
+                )
+                self.context = self._pw.chromium.launch_persistent_context(
+                    user_data_dir=str(data_path),
+                    channel="chrome",
+                    headless=headless,
+                    slow_mo=slow_mo,
+                    args=[f"--profile-directory={profile_dir}"],
+                    viewport={"width": 1280, "height": 800},
+                )
+                self._persistent = True
+                self.browser = None
+                self.context.set_default_timeout(timeout)
+                self.page = self.context.pages[0] if self.context.pages else self.context.new_page()
+            else:
+                self.browser = self._pw.chromium.launch(headless=headless, slow_mo=slow_mo)
+                if STATE_FILE.exists():
+                    self.context = self.browser.new_context(storage_state=str(STATE_FILE))
+                    logger.info("Restored Quotex browser storage state")
+                else:
+                    self.context = self.browser.new_context()
+                self._persistent = False
+                self.context.set_default_timeout(timeout)
+                self.page = self.context.new_page()
+
         self.login()
         return self.page
 
     def login(self) -> None:
         assert self.page is not None
+        # Attached / profile Chrome: reuse open session; avoid bouncing to sign-in if possible.
+        if self._persistent or self._cdp:
+            if self._looks_logged_in():
+                logger.info("Already logged in (manual Chrome session)")
+                self._after_login()
+                return
+            demo_url = str(
+                self.cfg.get("demo_trade_url")
+                or "https://quotex.com/en/demo-trade"
+            )
+            # Already on a Quotex trade page — do not jump to a different host.
+            try:
+                cur = (self.page.url or "").lower()
+            except Exception:  # noqa: BLE001
+                cur = ""
+            if ("quotex.com" in cur or "qxbroker.com" in cur) and (
+                "demo-trade" in cur or "/trade" in cur
+            ):
+                logger.info("Already on trade desk (%s) — keeping this tab", cur)
+                self._after_login()
+                return
+            logger.info("Opening Quotex demo desk: %s", demo_url)
+            self.page.goto(demo_url, wait_until="domcontentloaded")
+            if self._looks_logged_in():
+                logger.info("Already logged in via Chrome session")
+                self._after_login()
+                return
+            logger.info(
+                "Not on trade desk yet — solve captcha/sign in manually in THIS Chrome window "
+                "(bot will wait)."
+            )
+
         url = self.cfg.get("base_url", "https://quotex.com/en/sign-in")
         logger.info("Opening Quotex login: %s", url)
         self.page.goto(url, wait_until="domcontentloaded")
@@ -135,7 +231,10 @@ class QuotexSession:
         if "demo-trade" in url or (url.rstrip("/").endswith("/trade") and "tournament" not in url):
             return True
         if "tournament" in url or "trade" not in url:
-            demo_url = "https://quotex.com/en/demo-trade"
+            demo_url = str(
+                self.cfg.get("demo_trade_url")
+                or "https://quotex.com/en/demo-trade"
+            )
             logger.warning("Off trade desk (%s) — navigating back to %s", url, demo_url)
             try:
                 self.page.goto(demo_url, wait_until="domcontentloaded")
@@ -186,8 +285,14 @@ class QuotexSession:
         # Prefer dedicated demo-trade URL (quotex.com)
         try:
             cur = self.page.url.lower()
-            if "demo-trade" not in cur:
-                demo_url = "https://quotex.com/en/demo-trade"
+            # Stay on quotex.com if already trading (demo or trade URL).
+            if "demo-trade" in cur or ("quotex.com" in cur and "/trade" in cur):
+                pass
+            elif "demo-trade" not in cur:
+                demo_url = str(
+                    self.cfg.get("demo_trade_url")
+                    or "https://quotex.com/en/demo-trade"
+                )
                 logger.info("Navigating to demo trade UI: %s", demo_url)
                 self.page.goto(demo_url, wait_until="domcontentloaded")
                 self.page.wait_for_timeout(1500)
@@ -230,6 +335,9 @@ class QuotexSession:
 
     def _save_state(self) -> None:
         assert self.context is not None
+        # Persistent / CDP Chrome already stores cookies; skip playwright storage export.
+        if self._persistent or self._cdp:
+            return
         self.context.storage_state(path=str(STATE_FILE))
 
     def reconnect(self) -> Page:
@@ -239,10 +347,21 @@ class QuotexSession:
 
     def close(self) -> None:
         try:
-            if self.context:
+            if self.context and not self._persistent and not self._cdp:
                 self._save_state()
         except Exception:  # noqa: BLE001
             pass
+        # CDP: disconnect Playwright only — do not kill the user's Chrome.
+        if self._cdp:
+            try:
+                if self._pw:
+                    self._pw.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            self.page = self.context = self.browser = self._pw = None
+            self._persistent = False
+            self._cdp = False
+            return
         for obj in (self.context, self.browser):
             try:
                 if obj:
@@ -255,6 +374,8 @@ class QuotexSession:
             except Exception:  # noqa: BLE001
                 pass
         self.page = self.context = self.browser = self._pw = None
+        self._persistent = False
+        self._cdp = False
 
 
 def credentials_from_env() -> tuple[str, str]:

@@ -1,14 +1,17 @@
-version: 32
-updated_at: '2026-10-27T10:00:00+00:00'
-min_confidence: 0.40
+version: 36
+updated_at: '2026-10-30T09:00:00.000000+00:00'
+min_confidence: 0.60
 voters:
-  rsi_ema_bb: 0.35
-  candle_pattern: 0.15
-  mtf_alignment: 0.30
-  mean_reversion_band: 0.20
+  mtf_alignment: 0.4102
+  mean_reversion_band: 0.3898
+  rsi_ema_bb: 0.14
+  candle_pattern: 0.06
 stats:
-  accuracy_percent: 0.0
-  samples: 0
-  note: Reset to requirements-aligned balanced voters (no demo force / alternate sides)
+  accuracy_percent: 99.21
+  samples: 126
 changelog:
 - v32 restore requirements defaults; remove demo smoke bias
+- v33 online loss min_conf=0.43 loss_raise_min_conf->0.43
+- v34 online acc=40.00% samples=5 min_conf=0.46
+- v35 online acc=99.21% samples=126 min_conf=0.49
+- v36 raise floor to 0.60 after Phase-1 reliability (filter sticky 0.55 CALL spam)

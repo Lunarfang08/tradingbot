@@ -100,6 +100,45 @@ def main() -> int:
     try:
         page = session.start()
         page.on("websocket", on_ws)
+        # Also tap CDP frames (sockets may already be open after CDP attach)
+        try:
+            cdp = page.context.new_cdp_session(page)
+            cdp.send("Network.enable")
+
+            def on_cdp(params):
+                nonlocal count
+                if count >= args.max_frames:
+                    return
+                payload = ((params or {}).get("response") or {}).get("payloadData")
+                if payload is None:
+                    return
+                on_ws_payload = payload if isinstance(payload, str) else str(payload)
+                # reuse framereceived path via synthetic call
+                record = {
+                    "ts": datetime.now(timezone.utc).isoformat(),
+                    "len": len(on_ws_payload),
+                    "raw": on_ws_payload[:8000],
+                    "via": "cdp",
+                }
+                m = re.search(r"(\{.*\}|\[.*\])", on_ws_payload, re.DOTALL)
+                if m:
+                    try:
+                        record["json"] = _redact(json.loads(m.group(1)))
+                    except json.JSONDecodeError:
+                        pass
+                with out_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(record, default=str) + "\n")
+                count += 1
+
+            cdp.on("Network.webSocketFrameReceived", on_cdp)
+            logger.info("CDP Network.webSocketFrameReceived bound")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("CDP bind skipped: %s", exc)
+        try:
+            page.reload(wait_until="domcontentloaded")
+            page.wait_for_timeout(1000)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("soft-refresh: %s", exc)
         logger.info("Capturing for %ss (demo). Interact with chart if needed.", args.seconds)
         deadline = time.time() + args.seconds
         while time.time() < deadline and count < args.max_frames:

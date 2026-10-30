@@ -74,12 +74,46 @@ def looks_like_settlement(d: dict) -> bool:
     if not isinstance(d, dict):
         return False
     keys = {str(k).lower() for k in d}
-    has_result = bool(keys & {"profit", "pnl", "win", "won", "status", "result", "income", "close_profit"})
-    has_id = bool(keys & {"asset", "symbol", "pair", "id", "ticket", "deal", "requestid", "option_id", "close_ms"})
+    has_result = bool(
+        keys
+        & {
+            "profit",
+            "pnl",
+            "win",
+            "won",
+            "status",
+            "result",
+            "income",
+            "close_profit",
+            "deals",
+            "closeReason",
+            "close_reason",
+        }
+    )
+    has_id = bool(
+        keys
+        & {
+            "asset",
+            "symbol",
+            "pair",
+            "id",
+            "ticket",
+            "deal",
+            "requestid",
+            "option_id",
+            "close_ms",
+            "openTime",
+            "open_time",
+        }
+    )
     # Deals history rows often look like this
     if has_result and has_id:
         return True
     if "profit" in keys and ("command" in keys or "request_id" in keys or "open_time" in keys):
+        return True
+    # Quotex-style: command + profit after close
+    cmd = str(_get(d, "command") or "").lower()
+    if cmd in {"close", "deal", "result", "history"} and ("profit" in keys or "pnl" in keys):
         return True
     return False
 
@@ -228,19 +262,68 @@ class QuotexFeed:
         self._attached = False
         self._last_ws_at: str | None = None
         self._ws_frame_count = 0
+        self._cdp = None
+        self._cdp_bound = False
 
-    def attach(self) -> None:
-        if self._attached or self.page is None:
+    def attach(self, *, soft_refresh: bool = False) -> None:
+        if self.page is None:
             return
-        self.page.on("websocket", self._on_websocket)
-        self._attached = True
-        logger.info("QuotexFeed WebSocket listener attached")
+        if not self._attached:
+            self.page.on("websocket", self._on_websocket)
+            self._attached = True
+            logger.info("QuotexFeed WebSocket listener attached")
+        self._attach_cdp()
+        if soft_refresh:
+            self.refresh_sockets()
 
-    def rebind(self, page) -> None:
-        """After reconnect: attach listener to a new page (store preserved)."""
+    def rebind(self, page, *, soft_refresh: bool = True) -> None:
+        """After CDP connect / reconnect: re-hook listeners (store preserved)."""
         self.page = page
         self._attached = False
-        self.attach()
+        self._cdp = None
+        self._cdp_bound = False
+        self.attach(soft_refresh=soft_refresh)
+
+    def refresh_sockets(self) -> None:
+        """Reload trade page so sockets reopen under Playwright + CDP listeners."""
+        if self.page is None:
+            return
+        try:
+            url = self.page.url or ""
+            if "demo-trade" not in url.lower() and "trade" not in url.lower():
+                url = "https://quotex.com/en/demo-trade"
+            logger.info("QuotexFeed soft-refresh to rebind sockets: %s", url)
+            self.page.reload(wait_until="domcontentloaded")
+            self.page.wait_for_timeout(1500)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("QuotexFeed soft-refresh failed: %s", exc)
+
+    def _attach_cdp(self) -> None:
+        """CDP Network.webSocketFrameReceived catches sockets already open at attach time."""
+        if self._cdp_bound or self.page is None:
+            return
+        try:
+            self._cdp = self.page.context.new_cdp_session(self.page)
+            self._cdp.send("Network.enable")
+
+            def on_frame(params: dict[str, Any]) -> None:
+                try:
+                    response = (params or {}).get("response") or {}
+                    payload = response.get("payloadData")
+                    if payload is None:
+                        return
+                    text = payload if isinstance(payload, str) else str(payload)
+                    self._last_ws_at = datetime.now(timezone.utc).isoformat()
+                    self._ws_frame_count += 1
+                    self._ingest_payload(text)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("cdp ws frame handler: %s", exc)
+
+            self._cdp.on("Network.webSocketFrameReceived", on_frame)
+            self._cdp_bound = True
+            logger.info("QuotexFeed CDP Network.webSocketFrameReceived bound")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("QuotexFeed CDP WS bind failed (DOM fallback still ok): %s", exc)
 
     def _on_websocket(self, ws) -> None:
         def on_frame(payload: str) -> None:
@@ -252,6 +335,15 @@ class QuotexFeed:
             ws.on("framereceived", lambda payload: on_frame(payload if isinstance(payload, str) else str(payload)))
         except Exception as exc:  # noqa: BLE001
             logger.debug("ws framereceived hook failed: %s", exc)
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "ws_frames": self._ws_frame_count,
+            "last_ws_at": self._last_ws_at,
+            "cdp_bound": self._cdp_bound,
+            "attached": self._attached,
+            "settlements_queued": len(self._settlements),
+        }
 
     def _ingest_payload(self, payload: str) -> None:
         candles, settlements = ingest_json_payload(payload)

@@ -345,6 +345,52 @@ def agent_desk_payload() -> dict[str, Any]:
     }
 
 
+def desk_health_strip() -> dict[str, Any]:
+    """One-screen health: feed, dry vs live, invalid rate, settled accuracy, alerts."""
+    hearts = read_all()
+    out: dict[str, Any] = {}
+    for name in ("quotex", "binance"):
+        hb = hearts.get(name) or {}
+        health = hb.get("health") or {}
+        alerts = list(hb.get("alerts") or [])
+        summary = platform_summary(name)
+        invalid_rate = health.get("invalid_rate")
+        if invalid_rate is None and summary.get("trades"):
+            invalid_rate = round(
+                float(summary.get("invalids") or 0) / max(int(summary.get("trades") or 1), 1) * 100,
+                2,
+            )
+        feed = health.get("feed") or {}
+        if name == "quotex":
+            if int(feed.get("ws_frames") or 0) == 0 and hb.get("state") == "running":
+                if "quotex_ws_silent_dom_fallback" not in alerts:
+                    alerts.append("quotex_ws_silent_dom_fallback")
+            last_sig = (hb.get("last_signal") or {})
+            if last_sig.get("gate") in {"stake_unverified", "entry_missing", "payout_below_min", "asset_mismatch"}:
+                alerts.append(f"quotex_{last_sig.get('gate')}")
+        if name == "binance" and int(health.get("ghost_dry_opens") or 0) > 0:
+            if not any(str(a).startswith("binance_ghost") for a in alerts):
+                alerts.append(f"binance_ghost_dry_opens:{health.get('ghost_dry_opens')}")
+        out[name] = {
+            "state": hb.get("state"),
+            "updated_at": hb.get("updated_at"),
+            "dry_run": hb.get("dry_run", health.get("dry_run")),
+            "mode": hb.get("mode") or health.get("mode"),
+            "open_count": health.get("open_count", 0),
+            "ws_frames": feed.get("ws_frames"),
+            "last_ws_at": feed.get("last_ws_at"),
+            "settled_accuracy": health.get("settled_accuracy", summary.get("accuracy_percent")),
+            "settled_n": health.get("settled_n", summary.get("evaluated")),
+            "invalid_rate": invalid_rate,
+            "pending": health.get("pending", summary.get("pending")),
+            "invalids": health.get("invalids", summary.get("invalids")),
+            "last_20": health.get("last_20") or summary.get("recent", [])[-20:],
+            "alerts": alerts,
+            "healthy": hb.get("state") == "running" and not alerts,
+        }
+    return out
+
+
 def dashboard_payload() -> dict[str, Any]:
     from shared.config_loader import load_binance, load_quotex, load_shared
 
@@ -420,6 +466,7 @@ def dashboard_payload() -> dict[str, Any]:
             "bot_heartbeats": read_all(),
         },
         "agent_desk": desk,
+        "desk_health": desk_health_strip(),
         "totals": {
             "trades": total_trades,
             "net_pnl": round(total_pnl, 4),

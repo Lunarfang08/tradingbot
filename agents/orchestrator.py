@@ -84,7 +84,9 @@ class Desk:
             self.assets = self.agents_cfg.get("platforms", {}).get("quotex", {}).get("assets") or self.platform_cfg.get(
                 "assets", ["EURUSD"]
             )
-            desk_plat = self.agents_cfg.get("platforms", {}).get("quotex", {})
+            desk_plat = self.agents_cfg.get("platforms", {}).get("quotex", {}) or {}
+            if desk_plat.get("min_confidence") is not None:
+                min_conf = max(min_conf, float(desk_plat["min_confidence"]))
         else:
             self.platform_cfg = load_binance()
             assert_demo_only(self.shared, self.platform_cfg, "binance")
@@ -97,6 +99,12 @@ class Desk:
                 "exits": self.platform_cfg.get("exits", {}),
                 "hold_minutes": int(self.agents_cfg.get("platforms", {}).get("binance", {}).get("hold_minutes", 45)),
             }
+            # Align Spot floor between agents.yaml platform block and weights.yaml
+            if desk_plat.get("min_confidence") is not None:
+                min_conf = max(
+                    float(self.agents_cfg.get("min_confidence") or 0),
+                    float(desk_plat["min_confidence"]),
+                )
 
         self.market = MarketSentinel(self.agents_cfg)
         self.council = SignalCouncil(self.agents_cfg, strategy, weights=voter_weights)
@@ -159,6 +167,24 @@ class Desk:
         self.executor.binance_exchange = self.binance_exchange
         self.watcher.binance_exchange = self.binance_exchange
 
+    def _reconcile_binance_opens(self) -> None:
+        """Drop ledger opens that have no base balance left on the demo exchange."""
+        if self.binance_exchange is None:
+            return
+        try:
+            bal = self.binance_exchange.fetch_balance()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("binance reconcile balance failed: %s", exc)
+            return
+        for row in self.ledger.list_open_trades(self.platform, exclude_dry_run=True):
+            asset = str(row.get("asset") or "")
+            base = asset.split("/")[0] if "/" in asset else asset
+            free = float((bal.get(base) or {}).get("free") or 0)
+            if free <= 0:
+                key = row["idempotency_key"]
+                logger.info("Reconcile: closing orphan open %s (no %s balance)", key, base)
+                self.ledger.update_trade_result(key, "invalid", 0.0)
+
     def _ensure_quotex_browser(self) -> None:
         if self.platform != "quotex" or self.replay_csv or self.quotex_session is not None:
             return
@@ -178,7 +204,8 @@ class Desk:
         page = self.quotex_session.start()
         self.quotex_market = QuotexMarketData(page, self.platform_cfg, store=self._store)
         self.quotex_feed = QuotexFeed(page, store=self._store)
-        self.quotex_feed.attach()
+        # CDP attach often happens after sockets are already open — bind CDP + soft-refresh.
+        self.quotex_feed.attach(soft_refresh=True)
         # Open EUR/USD + GBP/USD (etc.) as chart tabs so the desk can switch without manual UI
         try:
             tabs = self.quotex_market.ensure_asset_tabs(list(self.assets))
@@ -350,7 +377,9 @@ class Desk:
         market = self.market.evaluate(asset, df.iloc[:-1], payout_percent=payout)
         binary = self.platform == "quotex"
         council = self.council.evaluate(df, df_higher=higher, binary=binary)
-        self.risk.set_open_count(len(self.ledger.list_open_trades(self.platform)))
+        self.risk.set_open_count(
+            len(self.ledger.list_open_trades(self.platform, exclude_dry_run=True))
+        )
         # Demand higher confidence after recent losses
         self.gate.min_confidence = self.risk.effective_min_confidence(self.base_min_confidence)
 
@@ -427,15 +456,37 @@ class Desk:
 
         if not decision.approved or decision.side == Side.FLAT:
             return result
+        # Hard payout gate at place time (Quotex UI can show ~74%)
+        enforce_payout = bool(self.agents_cfg.get("risk", {}).get("enforce_min_payout", True))
+        min_payout = float(self.agents_cfg.get("risk", {}).get("min_payout_percent", 80))
+        if (
+            self.platform == "quotex"
+            and enforce_payout
+            and not self.dry_run
+            and market.payout_percent is not None
+            and float(market.payout_percent) < min_payout
+        ):
+            result["status"] = "payout_below_min"
+            result["reason"] = "payout_below_min"
+            result["approved"] = False
+            emit(
+                "reject",
+                f"{asset} payout={market.payout_percent}% < {min_payout}%",
+                platform=self.platform,
+                asset=asset,
+                payout=market.payout_percent,
+            )
+            return result
         # Binance Spot v1 is long-only — never send SELL entries to the exchange
         if self.platform == "binance" and decision.side in {Side.SELL, Side.PUT}:
             result["status"] = "spot_long_only_skip"
             result["reason"] = "spot_long_only_skip"
             return result
-        # Do not stack another BUY while this asset already has an open demo position
+        # Do not stack another BUY while this asset already has a *live* open position
         if self.platform == "binance":
             open_assets = {
-                str(r.get("asset")) for r in self.ledger.list_open_trades(self.platform)
+                str(r.get("asset"))
+                for r in self.ledger.list_open_trades(self.platform, exclude_dry_run=True)
             }
             if asset in open_assets:
                 result["status"] = "already_open"
@@ -521,8 +572,17 @@ class Desk:
             logger.info("Replay mode CSV=%s assets=%s", self.replay_csv, self.assets)
         elif self.platform == "binance":
             self._ensure_binance()
+            if not self.dry_run:
+                purged = self.ledger.purge_dry_run_opens(self.platform)
+                if purged:
+                    logger.info("Purged %s dry-run ghost open_trades before live-demo", purged)
+                self._reconcile_binance_opens()
         elif self.platform == "quotex":
             self._ensure_quotex_browser()
+            if not self.dry_run:
+                purged = self.ledger.purge_dry_run_opens(self.platform)
+                if purged:
+                    logger.info("Purged %s dry-run ghost open_trades before live-demo", purged)
             if self._store is None and self.replay_csv is None:
                 # Allow CSV via env for dry quotex without browser
                 sample = ROOT / "data" / "sample_eurusd_1m.csv"
@@ -596,7 +656,7 @@ class Desk:
 
                         self.quotex_market = QuotexMarketData(page, self.platform_cfg, store=self._store)
                         if self.quotex_feed is not None:
-                            self.quotex_feed.rebind(page)
+                            self.quotex_feed.rebind(page, soft_refresh=True)
                         self.executor.quotex_executor = QuotexExecutor(
                             page,
                             self.platform_cfg,
@@ -720,6 +780,56 @@ class Desk:
                         logger.exception("step failed for %s", asset)
                         emit("error", f"step failed for {asset}", platform=self.platform, asset=asset)
                 self.watcher.poll()
+                health: dict[str, Any] = {}
+                alerts: list[str] = []
+                try:
+                    import json as _json
+
+                    opens_live = self.ledger.list_open_trades(self.platform, exclude_dry_run=True)
+                    acc = self.ledger.accuracy_stats(self.platform)
+                    rows = self.ledger.trades_df_rows(self.platform)[-50:]
+                    invalid_n = sum(1 for r in rows if str(r.get("result", "")).lower() == "invalid")
+                    pending_n = sum(1 for r in rows if str(r.get("result", "")).lower() == "pending")
+                    health = {
+                        "open_count": len(opens_live),
+                        "dry_run": self.dry_run,
+                        "mode": "dry" if self.dry_run else "live_demo",
+                        "settled_accuracy": acc.get("accuracy_percent"),
+                        "settled_n": int(acc.get("wins", 0)) + int(acc.get("losses", 0)),
+                        "invalid_rate": round(invalid_n / max(len(rows), 1) * 100, 2),
+                        "pending": pending_n,
+                        "invalids": invalid_n,
+                        "last_20": [
+                            {
+                                "asset": r.get("asset"),
+                                "result": r.get("result"),
+                                "pnl": r.get("pnl"),
+                                "direction": r.get("direction"),
+                            }
+                            for r in rows[-20:]
+                        ],
+                    }
+                    if self.platform == "quotex" and self.quotex_feed is not None:
+                        fh = self.quotex_feed.health()
+                        health["feed"] = fh
+                        if int(fh.get("ws_frames") or 0) == 0:
+                            alerts.append("quotex_ws_silent_dom_fallback")
+                    if self.platform == "binance":
+                        health["reconciled_opens"] = len(opens_live)
+                        ghost_dry = 0
+                        for r in self.ledger.list_open_trades(self.platform):
+                            meta = r.get("meta_json") or "{}"
+                            try:
+                                md = _json.loads(meta) if isinstance(meta, str) else (meta or {})
+                            except Exception:  # noqa: BLE001
+                                md = {}
+                            if md.get("dry_run"):
+                                ghost_dry += 1
+                        if ghost_dry:
+                            alerts.append(f"binance_ghost_dry_opens:{ghost_dry}")
+                            health["ghost_dry_opens"] = ghost_dry
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("health status build: %s", exc)
                 write_status(
                     self.platform,
                     state="running",
@@ -727,7 +837,9 @@ class Desk:
                     dry_run=self.dry_run,
                     replay=bool(self.replay_csv),
                     replay_cursor=self._replay_cursor if self.replay_csv else None,
-                    mode="walking_replay" if self.replay_csv else "live",
+                    mode="walking_replay" if self.replay_csv else ("dry" if self.dry_run else "live_demo"),
+                    health=health,
+                    alerts=alerts,
                 )
                 if once:
                     break

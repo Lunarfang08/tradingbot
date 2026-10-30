@@ -116,7 +116,7 @@ def run_loop(
             page = session.start()
             market = QuotexMarketData(page, cfg, store=store)
             feed = QuotexFeed(page, store=store)
-            feed.attach()
+            feed.attach(soft_refresh=True)
             executor = QuotexExecutor(page, cfg, market_data=market, feed=feed)
             notify.notify_status(
                 "Quotex",
@@ -159,9 +159,9 @@ def run_loop(
                 market = QuotexMarketData(page, cfg, store=store)
                 if feed is None:
                     feed = QuotexFeed(page, store=store)
+                    feed.attach(soft_refresh=True)
                 else:
-                    feed.rebind(page)
-                feed.attach()
+                    feed.rebind(page, soft_refresh=True)
                 executor = QuotexExecutor(page, cfg, market_data=market, feed=feed)
                 notify.notify_status("Quotex", f"Reconnected attempt={reconnect_attempts}")
 

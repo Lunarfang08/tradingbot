@@ -4,7 +4,8 @@ dry_run: true  # --live-demo overrides this for actual demo clicks
 
 # Quotex web base URL (match the domain you use in the browser)
 base_url: https://quotex.com/en/sign-in
-# After login the trade UI is typically /en/demo-trade
+demo_trade_url: https://quotex.com/en/demo-trade
+# After login the trade UI is typically /en/demo-trade (or /en/trade on demo)
 
 # Requirements default assets (EUR/USD, GBP/USD)
 assets:
@@ -50,6 +51,16 @@ session:
   headless: false  # set true on VPS after first successful login
   slow_mo_ms: 100
   navigation_timeout_ms: 60000
+  login_wait_ms: 180000
+  # Manual Chrome first, then bot attaches (recommended when Cloudflare loops).
+  # 1) bash scripts/start_quotex_chrome.sh
+  # 2) Sign in to DEMO in that window
+  # 3) python -m agents.orchestrator --platform quotex --live-demo
+  connect_cdp: true
+  cdp_url: "http://127.0.0.1:9222"
+  use_system_chrome: false
+  chrome_user_data_dir: "/Users/pro2019/Desktop/tradingbot/logs/quotex_chrome_profile"
+  chrome_profile_directory: "Default"
 
 # UI selectors — may need retuning if Quotex updates their DOM
 selectors:
@@ -63,7 +74,7 @@ selectors:
   # Scoped to deal panel — bare text=Buy can hit Tournaments / promos
   call_button: '.section-deal button:has-text("Buy"), [class*="section-deal"] button:has-text("Buy"), button:has-text("Buy")'
   put_button: '.section-deal button:has-text("Sell"), [class*="section-deal"] button:has-text("Sell"), button:has-text("Sell")'
-  amount_input: 'input[type="number"], .section-deal__investment input, [class*="investment"] input'
+  amount_input: '.section-deal__investment input, [class*="section-deal"] [class*="investment"] input, [class*="investment"] input, input[inputmode="decimal"], input[inputmode="numeric"], input[type="number"]'
   payout_label: '.section-deal__profit, .payout, [class*="percent"]'
   price_label: '.current-price, .chart-price, [class*="price-value"]'
   expiry_control: '.section-deal__time, [class*="expiration"], [class*="time-frame"]'

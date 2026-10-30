@@ -37,6 +37,14 @@ def agents():
     return agent_desk_payload()
 
 
+@app.get("/api/health")
+def health():
+    """One-command desk health: feed, dry vs live, invalid rate, settled accuracy, alerts."""
+    from shared.stats import desk_health_strip
+
+    return {"generated_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(), "platforms": desk_health_strip()}
+
+
 @app.post("/api/emergency-stop")
 def emergency_stop():
     """Flip emergency_stop in shared.yaml (does not place/cancel exchange orders)."""

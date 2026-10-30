@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -20,6 +21,10 @@ def _meta_dry(row: dict[str, Any]) -> bool:
     except json.JSONDecodeError:
         return False
     return bool(meta_d.get("dry_run"))
+
+
+def _norm_asset(value: Any) -> str:
+    return str(value or "").replace("/", "").replace("_", "").replace("-", "").upper()
 
 
 class TradeWatcher:
@@ -47,27 +52,32 @@ class TradeWatcher:
         decision_id: int | None = None,
     ) -> None:
         raw = order.raw or {}
-        self.ledger.open_trade(
-            idempotency_key=order.idempotency_key,
-            platform=self.platform,
-            asset=asset,
-            direction=order.direction,
-            opened_at=datetime.now(timezone.utc).isoformat(),
-            expiry_at=order.expiry_at or "",
-            stake=order.stake,
-            meta={
-                "message": order.message,
-                "dry_run": order.dry_run,
-                "reason": decision_reason,
-                "decision_id": decision_id,
-                "entry_price": order.entry_price,
-                "stop": raw.get("stop"),
-                "take": raw.get("take"),
-                "amount": raw.get("amount"),
-                "tp_id": raw.get("tp_id"),
-                "order_id": raw.get("id"),
-            },
-        )
+        # Dry-run must NOT occupy open_trades — that ghosts already_open on --live-demo.
+        if not order.dry_run:
+            self.ledger.open_trade(
+                idempotency_key=order.idempotency_key,
+                platform=self.platform,
+                asset=asset,
+                direction=order.direction,
+                opened_at=datetime.now(timezone.utc).isoformat(),
+                expiry_at=order.expiry_at or "",
+                stake=order.stake,
+                meta={
+                    "message": order.message,
+                    "dry_run": False,
+                    "reason": decision_reason,
+                    "decision_id": decision_id,
+                    "entry_price": order.entry_price,
+                    "stop": raw.get("stop"),
+                    "take": raw.get("take"),
+                    "amount": raw.get("amount"),
+                    "tp_id": raw.get("tp_id"),
+                    "sl_id": raw.get("sl_id"),
+                    "oco_id": raw.get("oco_id"),
+                    "exit_mode": raw.get("exit_mode"),
+                    "order_id": raw.get("id") or raw.get("order_id") or getattr(order, "trade_id", None),
+                },
+            )
         self.ledger.record_trade(
             platform=self.platform,
             asset=asset,
@@ -150,6 +160,17 @@ class TradeWatcher:
         elif stop and price <= stop:
             result = "loss"
             exit_price = stop
+            # Unlock resting TP if any, then flatten
+            if tp_id:
+                try:
+                    self.binance_exchange.cancel_order(str(tp_id), asset)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("cancel tp on SL hit: %s", exc)
+            try:
+                bal = self.binance_exchange.fetch_balance()
+                free_base = float(bal.get(base, {}).get("free") or 0)
+            except Exception:  # noqa: BLE001
+                pass
             if free_base > 0 and amount > 0:
                 try:
                     sell_amt = min(free_base, amount)
@@ -161,6 +182,18 @@ class TradeWatcher:
         elif take and price >= take:
             result = "win"
             exit_price = take
+            # Cancel resting SL (locks base) so TP market sell can fill
+            if sl_id:
+                try:
+                    self.binance_exchange.cancel_order(str(sl_id), asset)
+                    time.sleep(0.3)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("cancel sl before TP sell: %s", exc)
+            try:
+                bal = self.binance_exchange.fetch_balance()
+                free_base = float(bal.get(base, {}).get("free") or 0)
+            except Exception:  # noqa: BLE001
+                pass
             if free_base > 0 and amount > 0:
                 try:
                     sell_amt = min(free_base, amount)
@@ -268,19 +301,41 @@ class TradeWatcher:
                         pass
                 continue
 
-            # Live Quotex: match by trade_id first, then asset + time window
+            # Live Quotex: match by trade_id first, then asset + direction + stake window
             evt = None
             order_id = str(meta_d.get("order_id") or meta_d.get("trade_id") or "")
+            want_dir = str(row.get("direction") or meta_d.get("direction") or "").upper()
+            want_stake = float(row.get("stake") or 0)
             if order_id and order_id in feed_by_id:
                 evt = feed_by_id[order_id]
             else:
                 norm_asset = str(asset).replace("/", "").replace("_", "").upper()
-                candidates = feed_by_asset.get(norm_asset) or feed_by_asset.get(asset) or []
-                # Prefer newest unused settlement for this asset
-                for cand in reversed(candidates):
-                    if cand.result in {"win", "loss"}:
-                        evt = cand
-                        break
+                candidates = list(feed_by_asset.get(norm_asset) or feed_by_asset.get(asset) or [])
+                # Prefer UNKNOWN-asset settlements when chart asset known
+                if norm_asset:
+                    candidates = candidates + list(feed_by_asset.get("UNKNOWN") or [])
+                scored: list[tuple[int, Any]] = []
+                for cand in candidates:
+                    if cand.result not in {"win", "loss"}:
+                        continue
+                    score = 0
+                    if cand.direction and want_dir and str(cand.direction).upper() == want_dir:
+                        score += 3
+                    if want_stake > 0 and abs(float(cand.pnl or 0)) > 0:
+                        # win pnl ≈ stake * payout; loss ≈ -stake
+                        mag = abs(float(cand.pnl))
+                        if abs(mag - want_stake) <= max(0.05, want_stake * 0.15) or abs(
+                            mag - want_stake * 0.8
+                        ) <= max(0.05, want_stake * 0.2):
+                            score += 2
+                    if cand.asset in {norm_asset, "UNKNOWN"}:
+                        score += 1
+                    scored.append((score, cand))
+                scored.sort(key=lambda x: x[0], reverse=True)
+                if scored and scored[0][0] >= 1:
+                    evt = scored[0][1]
+                elif scored:
+                    evt = scored[0][1]
 
             if evt is not None and self.platform == "quotex":
                 pnl = float(evt.pnl)
@@ -306,7 +361,49 @@ class TradeWatcher:
                     settled.append(binance_settle)
                 continue
 
-            # Expiry timeout without settlement → invalid
+            # Quotex: keep pending until history scrape + expiry grace complete
+            if expiry_at and self.platform == "quotex":
+                try:
+                    from datetime import timedelta
+
+                    exp = datetime.fromisoformat(expiry_at.replace("Z", "+00:00"))
+                    # Allow ~90s after expiry for history panel / WS settle before invalid
+                    if now < exp + timedelta(seconds=90):
+                        continue
+                    # One last history scrape before marking invalid
+                    if self.quotex_feed is not None:
+                        try:
+                            for cand in self.quotex_feed.scrape_deals_history():
+                                if cand.result not in {"win", "loss"}:
+                                    continue
+                                norm_asset = str(asset).replace("/", "").replace("_", "").upper()
+                                if cand.asset not in {norm_asset, "UNKNOWN"} and _norm_asset(
+                                    cand.asset
+                                ) != norm_asset:
+                                    continue
+                                if want_dir and cand.direction and str(cand.direction).upper() != want_dir:
+                                    continue
+                                pnl = float(cand.pnl)
+                                if pnl == 0:
+                                    payout = float(meta_d.get("payout") or 80) / 100.0
+                                    pnl = want_stake * payout if cand.result == "win" else -want_stake
+                                self.ledger.update_trade_result(key, cand.result, pnl)
+                                self._emit_settled(pnl, str(cand.result))
+                                settled.append({"key": key, "result": cand.result, "pnl": pnl})
+                                break
+                            else:
+                                self.ledger.update_trade_result(key, "invalid", 0.0)
+                                settled.append({"key": key, "result": "invalid", "pnl": 0.0})
+                            continue
+                        except Exception as exc:  # noqa: BLE001
+                            logger.debug("late history settle: %s", exc)
+                    self.ledger.update_trade_result(key, "invalid", 0.0)
+                    settled.append({"key": key, "result": "invalid", "pnl": 0.0})
+                except ValueError:
+                    pass
+                continue
+
+            # Other platforms: Expiry timeout without settlement → invalid
             if expiry_at:
                 try:
                     from datetime import timedelta

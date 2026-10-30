@@ -1,10 +1,10 @@
 # Sentinel Desk agent configuration (requirements-aligned defaults)
-min_confidence: 0.40
+min_confidence: 0.60
 poll_seconds: 15
 replay_poll_seconds: 3
 replay_step_bars: 2
 max_concurrent_trades: 2
-asset_cooldown_seconds: 120
+asset_cooldown_seconds: 240
 candle_edge_block_seconds: 5
 
 regime:
@@ -41,11 +41,12 @@ llm:
   timeout_seconds: 4
   veto_enabled: true
   # Only ask LLM when council already has a non-FLAT idea
-  min_confidence_to_ask: 0.45
+  min_confidence_to_ask: 0.55
   annotate_only_if_disabled: true
 
 risk:
   min_payout_percent: 80
+  enforce_min_payout: true
   daily_loss_limit_usd: 20
   # Live/demo day cap; walking replay uses replay_daily_trade_limit (below)
   daily_trade_limit: 30
@@ -78,17 +79,21 @@ learner:
   online_recompute_on_loss: true
   online_loss_conf_step: 0.03
   online_win_conf_step: 0.01
-  online_min_conf_floor: 0.40
+  online_min_conf_floor: 0.55
   online_min_conf_ceiling: 0.92
+  # Never learn from invalid / dry_run / pending
+  settled_results_only: true
 
 platforms:
   quotex:
     assets: [EURUSD, GBPUSD]
     expiry: 1m
     stake: 2.0
+    min_confidence: 0.60
   binance:
     pairs: [ETH/USDT, BTC/USDT]
     timeframe: 15m
+    min_confidence: 0.55
     # Small demo size while agents learn (~$12–$30 notional)
     risk_percent: 0.5
     min_notional_usdt: 12

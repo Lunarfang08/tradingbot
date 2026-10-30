@@ -28,15 +28,26 @@ Hybrid multi-agent trading desk for **Quotex demo** and **Binance testnet**.
 - Nightly/full recompute: `python -m agents.orchestrator --platform quotex --learn`  
 
 
+## Reliability notes
+
+- Quotex `--live-demo`: start Chrome with `bash scripts/start_quotex_chrome.sh`, then attach via CDP.
+- Quotex place aborts if stake unverified, entry missing, or chart asset mismatch.
+- Binance dry-run does not ghost `open_trades`; `--live-demo` purges dry ghosts and reconciles balances.
+- Learner runs only on settled win/loss.
+
 ## Commands
 
 ```bash
 source .venv/bin/activate
 python -m dashboard.app
+python scripts/desk_status.py
 python -m agents.orchestrator --platform quotex --replay data/sample_eurusd_1m.csv --once
 python -m agents.orchestrator --platform binance --once
+python -m agents.orchestrator --platform binance --live-demo
+# Quotex demo (after start_quotex_chrome.sh + DEMO login):
+python -m agents.orchestrator --platform quotex --live-demo
 python scripts/calibrate_sentinel.py --csv data/sample_eurusd_1m.csv --write-weights
 python -m agents.orchestrator --platform quotex --learn
 ```
 
-Config: `config/agents.yaml`, `config/weights.yaml`. Ledger: `logs/ledger.db`.
+Config: `config/agents.yaml`, `config/weights.yaml`, `config/quotex.yaml`, `config/binance.yaml`. Ledger: `logs/ledger.db`.

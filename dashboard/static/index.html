@@ -175,6 +175,7 @@
   </header>
   <main>
     <section id="banner"></section>
+    <section class="grid-2" id="deskHealth"></section>
     <section class="grid" id="totals"></section>
     <section class="grid-2" id="accuracy"></section>
     <section class="grid-2">
@@ -251,12 +252,36 @@
       <div class="meta">Equity now <strong class="${last>=0?"side-call":"side-put"}">${money(last)}</strong> · ${points.length} settled points</div>`;
     }
 
+    function renderHealthCard(name, h) {
+      if (!h) return `<div class="card"><h2>${name}</h2><div class="meta">No heartbeat</div></div>`;
+      const alerts = h.alerts || [];
+      const feedBits = (h.ws_frames != null)
+        ? `WS frames ${h.ws_frames}${h.ws_frames === 0 ? " (DOM fallback)" : ""}`
+        : "feed n/a";
+      return `
+        <div class="card">
+          <h2>${name.toUpperCase()} health
+            <span class="pill ${h.healthy ? "on" : (alerts.length ? "danger" : "off")}">${h.healthy ? "healthy" : (h.state || "—")}</span>
+            <span class="pill ${h.dry_run ? "off" : "on"}">${h.mode || (h.dry_run ? "dry" : "live")}</span>
+          </h2>
+          <div class="grid" style="grid-template-columns:1fr 1fr 1fr; gap:0.5rem;">
+            <div><div class="label">Settled acc</div><div class="value sm ${gateClass(h.settled_n >= 100 && h.settled_accuracy > 95 ? "passing" : "collecting")}">${pct(h.settled_accuracy)}%</div><div class="meta">${h.settled_n||0} settled</div></div>
+            <div><div class="label">Invalid rate</div><div class="value sm ${Number(h.invalid_rate)>20?"bad":""}">${pct(h.invalid_rate)}%</div><div class="meta">pending ${h.pending||0} · opens ${h.open_count||0}</div></div>
+            <div><div class="label">Feed</div><div class="value sm">${feedBits}</div><div class="meta">${ageLabel(h.updated_at)}</div></div>
+          </div>
+          ${alerts.length ? `<div class="note" style="color:var(--bad)">Alerts: ${alerts.join(", ")}</div>` : `<div class="note">No alerts</div>`}
+        </div>`;
+    }
+
     function render(data) {
       document.getElementById("updated").textContent = "Updated " + new Date(data.generated_at).toLocaleString();
       const t = data.totals;
       const a = data.accuracy;
       const demoGate = a.demo.gate;
       const desk = data.agent_desk || {};
+      const dh = data.desk_health || {};
+      document.getElementById("deskHealth").innerHTML =
+        renderHealthCard("quotex", dh.quotex) + renderHealthCard("binance", dh.binance);
 
       const alive = !!desk.bot_alive;
       const activePlat = desk.active_platform || "—";

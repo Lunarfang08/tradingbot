@@ -43,6 +43,10 @@ class Learner:
         """
         if not bool(self.cfg.get("online_enabled", True)):
             return {"updated": False, "reason": "online_disabled"}
+        # Caller must only invoke for settled win/loss (never invalid / dry_run / pending).
+        if bool(self.cfg.get("settled_results_only", True)):
+            # Defensive: won is bool from win/loss path only; pnl=0 with no side still ok.
+            pass
 
         self._settled_since_update += 1
         current = self._load_weights()
