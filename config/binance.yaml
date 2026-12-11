@@ -1,0 +1,75 @@
+market: spot  # spot only for v1
+# demo.binance.com (API keys from Demo Trading API Management)
+use_demo: true
+use_testnet: false  # classic testnet.binance.vision — mutually exclusive with use_demo
+
+# Small-size learning defaults (demo money only)
+pairs:
+  - ETH/USDT
+  - BTC/USDT
+
+timeframe: 15m
+
+position:
+  # ~0.5% of ~$5k USDT ≈ $25 per trade (keep small while agents learn)
+  risk_percent_of_balance: 0.1
+  min_notional_usdt: 12
+  max_notional_usdt: 12
+
+exits:
+  # Tighter for demo learning so sells/settles happen sooner (widen later)
+  stop_loss_percent: 1.0
+  take_profit_percent: 1.5
+  trailing_stop_enabled: false
+  trailing_stop_percent: 1.0
+
+orders:
+  entry_type: market  # market | limit
+  # OCO preferred; demo Spot often rejects OCO → SL-only + TradeWatcher TP
+  exit_type: oco
+
+strategy:
+  rsi_period: 14
+  # Slightly looser while collecting demo fills (tighten later)
+  rsi_oversold: 40
+  rsi_overbought: 70
+  rsi_lookback_bars: 12
+  bollinger_lookback_bars: 12
+  ema_fast: 9
+  ema_slow: 21
+  bollinger_filter: false
+  bollinger_period: 20
+  bollinger_std: 2.0
+  candle_pattern_filter: false
+  long_only: true
+
+risk:
+  # Must match config/agents.yaml risk (desk SSOT) — startup asserts equality.
+  daily_loss_limit_usd: 5.0
+  daily_loss_limit_percent: 5.0
+  daily_trade_limit: 30
+  max_open_positions: 2
+  consecutive_loss_stop: 3
+
+backtest:
+  fee_rate: 0.001
+  slippage_bps: 5
+
+api:
+  enable_trading: true
+  # withdrawals must remain disabled on the exchange API key
+  respect_rate_limits: true
+
+# Daily trend-regime strategy ("market up/down" prediction). Evidence: scripts/research_trend_rider.py
+trend_rider:
+  enabled: true
+  entries_enabled: false  # new entries must pass the council/LLM/risk pipeline
+  assets: [BTC/USDT, ETH/USDT]
+  notional_usdt: 50          # demo money; one position per coin
+  enter_score: 0.5714        # >= 4 of 7 trend rules bullish
+  exit_score: 0.2857         # <= 2 of 7 bullish
+  atr_stop_mult: 3.0         # protective stop = entry - 3*ATR(14, daily)
+  check_seconds: 600
+  # Gate for the 15m scalper: only allow its long entries while the daily regime is not bearish.
+  scalper_regime_gate: true
+  scalper_min_score: 0.4286  # >= 3 of 7 bullish

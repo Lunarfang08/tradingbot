@@ -1,0 +1,24 @@
+version: 39
+updated_at: '2026-11-18T11:20:40.691369+00:00'
+min_confidence: 0.45
+voters:
+  rsi_ema_bb: 0.35
+  candle_pattern: 0.15
+  mtf_alignment: 0.3
+  mean_reversion_band: 0.2
+stats:
+  accuracy_percent: 20.0
+  samples: 5
+changelog:
+- v32 restore requirements defaults; remove demo smoke bias
+- v33 online loss min_conf=0.43 loss_raise_min_conf->0.43
+- v34 online acc=40.00% samples=5 min_conf=0.46
+- v35 online acc=99.21% samples=126 min_conf=0.49
+- v36 raise floor to 0.60 after Phase-1 reliability (filter sticky 0.55 CALL spam)
+- v37 online loss min_conf=0.63 loss_raise_min_conf->0.63
+- v38 online loss min_conf=0.66 loss_raise_min_conf->0.66
+- v39 online acc=20.00% samples=5 min_conf=0.69
+- v40 manual reset for forward test - min_conf=0.50, voter weights back to agents.yaml defaults, online learner frozen
+- v41 min_conf=0.30 (owner request, demo data collection); mtf_alignment confirm-only
+- owner demo validation: require 0.85 confidence; online learning remains frozen
+- owner small demo execution test: min_conf=0.45; predictor and mandatory LLM review retained

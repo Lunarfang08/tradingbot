@@ -1,0 +1,192 @@
+# Sentinel Desk agent configuration (requirements-aligned defaults)
+min_confidence: 0.45
+poll_seconds: 5  # faster polling = fresher entry after candle close (was 15)
+replay_poll_seconds: 3
+replay_step_bars: 2
+max_concurrent_trades: 1
+asset_cooldown_seconds: 120  # (was 240)
+candle_edge_block_seconds: 5
+
+# Default demo agent on Binance and Quotex.
+price_move_demo:
+  warmup_seconds: 300
+  poll_seconds: 2
+  min_payout_percent: 65
+  quotex_otc_assets: [GBPUSD_OTC, EURUSD_OTC]
+  agent:
+    # Promote each desk to reversal only after its forward paper comparison.
+    entry_mode: {quotex: price_move, binance: price_move}
+    min_profit_probability: 0.75
+    target_entries: 7  # reporting only
+    daily_loss_limit_usd: 5
+    lookback_seconds: 60
+    min_move_bps: {binance: 4, quotex: 1}
+    # OTC demo quotes can move only a few ticks over the one-minute window.
+    min_move_bps_by_asset: {GBPUSD_OTC: 0.15, EURUSD_OTC: 0.15}
+    advisory_review_assets: [GBPUSD_OTC, EURUSD_OTC]
+    review_limit: 14
+    review_spacing_seconds: 900
+    review_timeout_seconds: 5
+
+regime:
+  adx_period: 14
+  atr_period: 14
+  atr_lookback: 100
+  chaos_atr_percentile: 90
+  trend_adx_min: 25
+  range_adx_max: 20
+  # false while collecting Binance demo fills + agent learning (re-enable later)
+  block_chaos: false
+
+meta_labeling:
+  enabled: true  # Local demo session collects decision-time snapshots and hypothetical outcomes.
+  queue_capacity: 4096
+  binance_depth: false  # Optional read-only depth snapshots and aggregate-trade stream.
+  llm_regime_tag: false  # Capture the tag in the existing review call for offline evaluation.
+  binance_cost:
+    enabled: false  # Can block a Binance demo BUY before execution.
+    multiple: 3
+    min_notional_usdt: 12
+    taker_fee_bps: 10
+    maker_fee_bps: 10
+    bnb_discount: 0  # Fractional fee discount. Set only for accounts with BNB fees enabled.
+    entry_liquidity: taker  # The actual demo executor uses market entries.
+  maker_paper:
+    enabled: false  # Compare hypothetical maker fills without placing limit orders.
+    timeout_s: 15
+    fallback: cancel  # cancel | market (simulated)
+    adverse_after_s: 30
+
+meta_gate:
+  shadow: true  # Collect scores during Stage B; do not block until calibrated.
+  enabled: false  # Only approved artifacts may block a demo entry.
+  kill_switch: false  # Set true to bypass gating while retaining scores. Reloaded each desk loop.
+  model_path:
+    quotex: reports/meta_quotex.json
+    binance: reports/meta_binance.json
+  min_p_win: {quotex: 0.60, binance: 0.60}
+  calibration_trades: 30
+  max_calibration_drift: 0.15
+
+stacking_capture:
+  enabled: false  # Timestamp demo settlements for offline voter stacking on the council route.
+
+session:
+  # UTC hours considered tradeable (London+NY overlap bias)
+  allowed_hours_utc: [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+  block_outside_session: false
+
+voters:
+  rsi_ema_bb:
+    weight: 0.35
+  candle_pattern:
+    weight: 0.15
+  mtf_alignment:
+    weight: 0.30
+    confirm_only: true  # trend filter: confirms, never triggers (alone it scored 48.5-49.2% on real data)
+  mean_reversion_band:
+    weight: 0.20
+  trend_predictor:
+    weight: 0.50       # past+present multi-timeframe trend -> P(next 1m up); speaks only when |p-0.5| >= min_edge
+    enabled: true
+    min_edge: 0.05     # ~top 10% most confident predictions (BTC/ETH walk-forward: 54.8-56.8% there)
+
+llm:
+  enabled: true  # OpenAI reviews eligible council setups
+  provider: openai  # openai | groq | openrouter | none
+  model_openai: gpt-6.2-sol
+  reasoning_effort: low
+  max_completion_tokens: 1024
+  # Groq account model IDs (llama-3.1-8b-instant is gone on this key)
+  model_groq: openai/gpt-oss-20b
+  model_openrouter: liquid/lfm-2.5-2.6b:free
+  timeout_seconds: 20
+  veto_enabled: true
+  # Only ask LLM when council already has a non-FLAT idea
+  min_confidence_to_ask: 0.45
+  require_review: true  # API errors/abstentions block new entries
+  annotate_only_if_disabled: true
+
+llm_predictor:
+  enabled: true
+  only_on_rule_setup: true  # do not pay the predictor while rule triggers are absent
+  mode: advisor            # rule council can propose entries when the LLM predictor abstains
+  provider: openai
+  model_openai: gpt-6.2-sol
+  reasoning_effort: low
+  max_completion_tokens: 1024
+  model_groq: openai/gpt-oss-20b
+  timeout_seconds: 20
+  max_tokens: 200
+  min_confidence: 0.45
+  weight: 0.25             # advisory vote; LLM risk review still applies
+
+intel:                     # internet research through MCP tools; feeds the LLM Predictor (untrusted context only)
+  enabled: true
+  refresh_seconds: 300
+  headlines_per_query: 5
+  central_banks: true      # Fed / ECB / BoE press releases from the last 24h
+  assets:
+    EURUSD:
+      queries: ["EUR USD forex", "euro dollar ECB"]
+    GBPUSD:
+      queries: ["GBP USD pound sterling", "Bank of England pound"]
+  servers: {}              # add ANY MCP server: name: {command: "...", args: ["..."], env: {}}
+  extra_calls: []          # e.g. [{server: name, tool: tool_name, args: {}}] - its text output is added to the brief
+
+risk:
+  min_payout_percent: 80
+  enforce_min_payout: true
+  daily_loss_limit_usd: 5
+  # Live/demo day cap; walking replay uses replay_daily_trade_limit (below)
+  daily_trade_limit: 30
+  replay_daily_trade_limit: 500
+  consecutive_loss_stop: 3
+  martingale_enabled: false
+
+# After a mistake: pause, cut stake, demand higher confidence; ease back on wins
+careful:
+  enabled: true
+  conf_boost_per_loss: 0.0  # fixed config during forward test (was 0.05)
+  max_conf_boost: 0.25
+  stake_cut_per_loss: 0.0  # fixed $2 stake keeps accuracy stats clean (was 0.35)
+  min_stake_mult: 0.25
+  cooldown_mult_per_loss: 1.0
+  pause_seconds_after_loss: 0  # (was 60)
+  replay_pause_seconds_after_loss: 0
+  wins_to_ease: 2
+  ease_conf_step: 0.02
+  ease_stake_step: 0.25
+
+learner:
+  min_samples: 30
+  target_accuracy: 95.0
+  min_trades_per_14d: 100
+  weights_path: config/weights.yaml
+  online_enabled: false  # frozen: learner rewrote config after 5 trades (noise); protocol needs fixed config
+  online_min_samples: 5
+  online_every_n_trades: 3
+  online_recompute_on_loss: true
+  online_loss_conf_step: 0.03
+  online_win_conf_step: 0.01
+  online_min_conf_floor: 0.45
+  online_min_conf_ceiling: 0.92
+  # Never learn from invalid / dry_run / pending
+  settled_results_only: true
+
+platforms:
+  quotex:
+    assets: [EURUSD, GBPUSD]
+    expiry: 1m
+    stake: 1.0
+    min_confidence: 0.45
+  binance:
+    pairs: [ETH/USDT, BTC/USDT]
+    timeframe: 15m
+    min_confidence: 0.45
+    # Fixed small $12 demo notional for execution testing.
+    risk_percent: 0.1
+    min_notional_usdt: 12
+    max_notional_usdt: 12
+    # Short maximum hold for bounded demo execution testing; TP/SL remain active.
+    hold_minutes: 10

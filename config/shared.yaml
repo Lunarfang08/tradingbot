@@ -1,0 +1,18 @@
+allow_live_trading: false
+trading_enabled: true
+emergency_stop: false
+telegram:
+  enabled: true
+  notify_on_entry: true
+  notify_on_exit: true
+  notify_on_error: true
+  daily_summary: true
+  weekly_summary: true
+logging:
+  level: INFO
+  directory: logs
+  export_csv: true
+dashboard:
+  host: 127.0.0.1
+  port: 8787
+  refresh_seconds: 5

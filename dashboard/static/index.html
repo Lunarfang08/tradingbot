@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RAFLAY Bot Monitor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=Outfit:wght@500;700&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #0e1410;
+      --panel: #162019;
+      --line: #2a3b30;
+      --text: #e6f0e8;
+      --muted: #8aa193;
+      --good: #3dcc7a;
+      --bad: #e85d5d;
+      --warn: #e6b84d;
+      --accent: #6dbf8a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: "Outfit", sans-serif;
+      color: var(--text);
+      background:
+        radial-gradient(1000px 500px at 10% -10%, #1a3324 0%, transparent 55%),
+        radial-gradient(800px 400px at 100% 0%, #1c2a22 0%, transparent 50%),
+        var(--bg);
+    }
+    header {
+      padding: 1.5rem 1.75rem 0.5rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 1rem;
+      flex-wrap: wrap;
+    }
+    .brand { font-size: 1.65rem; letter-spacing: 0.04em; font-weight: 700; }
+    .brand span { color: var(--accent); }
+    .sub { color: var(--muted); font-size: 0.95rem; margin-top: 0.25rem; }
+    .actions { display: flex; gap: 0.75rem; align-items: center; }
+    button {
+      font-family: inherit;
+      border: 1px solid var(--line);
+      background: var(--panel);
+      color: var(--text);
+      padding: 0.55rem 0.9rem;
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    button.danger { border-color: #6b3030; color: #ffb4b4; }
+    button:hover { border-color: var(--accent); }
+    main { padding: 1rem 1.75rem 2rem; display: grid; gap: 1rem; }
+    .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 0.9rem; }
+    .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.9rem; }
+    .grid-2 { display: grid; grid-template-columns: 1.2fr 1fr; gap: 0.9rem; }
+    @media (max-width: 1000px) {
+      .grid, .grid-3, .grid-2 { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 900px) { .grid { grid-template-columns: 1fr 1fr; } }
+    .card {
+      background: color-mix(in srgb, var(--panel) 92%, black);
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 1rem 1.1rem;
+    }
+    .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.08em; }
+    .value { font-family: "IBM Plex Mono", monospace; font-size: 1.55rem; margin-top: 0.35rem; font-weight: 600; }
+    .value.sm { font-size: 1.15rem; }
+    .value.good { color: var(--good); }
+    .value.bad { color: var(--bad); }
+    .value.warn { color: var(--warn); }
+    h2 { margin: 0 0 0.75rem; font-size: 1.05rem; }
+    h3 { margin: 0.85rem 0 0.45rem; font-size: 0.92rem; color: var(--muted); font-weight: 500; }
+    .pill {
+      display: inline-block;
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.75rem;
+      padding: 0.2rem 0.5rem;
+      border-radius: 999px;
+      border: 1px solid var(--line);
+      color: var(--muted);
+      margin-right: 0.35rem;
+      margin-bottom: 0.35rem;
+    }
+    .pill.on { color: var(--good); border-color: #2f6b48; }
+    .pill.off { color: var(--warn); border-color: #6b5a2f; }
+    .pill.danger { color: var(--bad); border-color: #6b3030; }
+    table { width: 100%; border-collapse: collapse; font-family: "IBM Plex Mono", monospace; font-size: 0.78rem; }
+    th, td { text-align: left; padding: 0.45rem 0.35rem; border-bottom: 1px solid var(--line); }
+    th { color: var(--muted); font-weight: 500; }
+    .meta { color: var(--muted); font-size: 0.85rem; }
+    .bar {
+      height: 10px;
+      background: #203028;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 0.55rem;
+    }
+    .bar > span {
+      display: block;
+      height: 100%;
+      background: linear-gradient(90deg, #2f8f57, #6dbf8a);
+      width: 0%;
+      transition: width 0.4s ease;
+    }
+    .bar.fail > span { background: linear-gradient(90deg, #8f2f2f, #e85d5d); }
+    .bar.warn > span { background: linear-gradient(90deg, #8f7a2f, #e6b84d); }
+    .pulse {
+      display: inline-block;
+      width: 8px; height: 8px;
+      border-radius: 50%;
+      background: var(--good);
+      margin-right: 0.4rem;
+      box-shadow: 0 0 0 0 rgba(61,204,122,0.6);
+      animation: pulse 1.6s infinite;
+    }
+    .pulse.idle { background: var(--warn); box-shadow: none; animation: none; }
+    .pulse.off { background: var(--muted); box-shadow: none; animation: none; }
+    @keyframes pulse {
+      0% { box-shadow: 0 0 0 0 rgba(61,204,122,0.55); }
+      70% { box-shadow: 0 0 0 10px rgba(61,204,122,0); }
+      100% { box-shadow: 0 0 0 0 rgba(61,204,122,0); }
+    }
+    .note {
+      margin-top: 0.65rem;
+      font-size: 0.85rem;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .side-call { color: var(--good); font-weight: 600; }
+    .side-put { color: var(--bad); font-weight: 600; }
+    .side-flat { color: var(--muted); }
+    .banner {
+      border: 1px solid #6b5a2f;
+      background: #241e10;
+      color: #f0d48a;
+      border-radius: 10px;
+      padding: 0.75rem 1rem;
+      font-size: 0.9rem;
+    }
+    .banner.ok { border-color: #2f6b48; background: #122018; color: #b8f0cc; }
+    .logbox {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.72rem;
+      max-height: 220px;
+      overflow: auto;
+      background: #0a100c;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 0.55rem 0.7rem;
+      white-space: pre-wrap;
+    }
+    .chart {
+      width: 100%;
+      height: 140px;
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <div class="brand">RAFLAY <span>Monitor</span></div>
+      <div class="sub">Demo trades opened since dashboard startup · Asia/Karachi</div>
+    </div>
+    <div class="actions">
+      <span class="meta" id="updated">—</span>
+      <button type="button" onclick="refresh()">Refresh</button>
+      <button type="button" class="danger" onclick="stopBot()">Emergency stop</button>
+    </div>
+  </header>
+  <main>
+    <section id="banner"></section>
+    <section class="grid-2" id="deskHealth"></section>
+    <section class="grid" id="totals"></section>
+    <section class="grid-2" id="accuracy"></section>
+    <section class="card" id="metaComparison" hidden></section>
+    <section class="grid-2">
+      <article class="card" id="equityCard"></article>
+      <article class="card" id="liveLog"></article>
+    </section>
+    <section class="card" id="agentDesk"></section>
+    <section class="card" id="live"></section>
+    <section class="card" id="safety"></section>
+    <section class="grid-3" id="platforms"></section>
+  </main>
+  <script>
+    const money = (n) => Number(n || 0).toFixed(2);
+    const pct = (n) => Number(n || 0).toFixed(2);
+    const cls = (n) => (n > 0 ? "good" : n < 0 ? "bad" : "");
+    const gateClass = (status) => status === "passing" ? "good" : status === "failing" ? "bad" : status === "collecting" ? "warn" : "";
+    const barClass = (status) => status === "passing" ? "" : status === "failing" ? "fail" : "warn";
+    const sideClass = (side) => side === "CALL" || side === "BUY" ? "side-call" : side === "PUT" || side === "SELL" ? "side-put" : "side-flat";
+    const reviewLabels = {
+      accepted: "Reviewed", veto: "Vetoed", advisory_veto: "Model advised skip", pending: "Pending", abstained: "Rule fallback",
+      unavailable: "Provider unavailable", cooldown: "Review cooldown", budget_exhausted: "Review budget spent"
+    };
+
+    function ageLabel(iso) {
+      if (!iso) return "no heartbeat";
+      const sec = Math.max(0, (Date.now() - new Date(iso).getTime()) / 1000);
+      if (sec < 20) return "live";
+      if (sec < 120) return Math.round(sec) + "s ago";
+      if (sec < 3600) return Math.round(sec / 60) + "m ago";
+      return "stale";
+    }
+
+    function renderGate(title, gate, accuracy, extraHtml = "") {
+      if (!gate) {
+        return `<div class="card"><h2>${title}</h2><div class="meta">No data yet</div></div>`;
+      }
+      return `
+        <div class="card">
+          <h2>${title}</h2>
+          <div class="grid" style="grid-template-columns:1fr 1fr; gap:0.75rem;">
+            <div>
+              <div class="label">Accuracy</div>
+              <div class="value ${gateClass(gate.status)}">${pct(accuracy)}%</div>
+            </div>
+            <div>
+              <div class="label">Target</div>
+              <div class="value sm warn">&gt; ${pct(gate.target_percent)}%</div>
+            </div>
+          </div>
+          <div class="note"><strong>${gate.label}</strong></div>
+          <div class="bar ${barClass(gate.status)}"><span style="width:${gate.progress_percent}%"></span></div>
+          <div class="meta" style="margin-top:0.4rem;">Settled trades ${gate.evaluated} / ${gate.min_trades} needed · Progress ${gate.progress_percent}%</div>
+          ${extraHtml}
+        </div>`;
+    }
+
+    function equitySvg(points) {
+      if (!points || !points.length) {
+        return '<div class="meta">No settled trades yet — equity curve appears after wins/losses.</div>';
+      }
+      const vals = points.map((p) => p.equity);
+      const min = Math.min(...vals, 0);
+      const max = Math.max(...vals, 0.01);
+      const w = 560, h = 140, pad = 12;
+      const span = (max - min) || 1;
+      const coords = points.map((p, i) => {
+        const x = pad + (i / Math.max(points.length - 1, 1)) * (w - pad * 2);
+        const y = h - pad - ((p.equity - min) / span) * (h - pad * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      });
+      const zeroY = h - pad - ((0 - min) / span) * (h - pad * 2);
+      const last = points[points.length - 1].equity;
+      const color = last >= 0 ? "#3dcc7a" : "#e85d5d";
+      return `<svg class="chart" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+        <line x1="${pad}" y1="${zeroY}" x2="${w-pad}" y2="${zeroY}" stroke="#2a3b30" stroke-dasharray="4 4"/>
+        <polyline fill="none" stroke="${color}" stroke-width="2.5" points="${coords.join(" ")}" />
+      </svg>
+      <div class="meta">Equity now <strong class="${last>=0?"side-call":"side-put"}">${money(last)}</strong> · ${points.length} settled points</div>`;
+    }
+
+    function renderHealthCard(name, h) {
+      if (!h) return `<div class="card"><h2>${name}</h2><div class="meta">No heartbeat</div></div>`;
+      const alerts = h.alerts || [];
+      const feedBits = (h.ws_frames != null)
+        ? `WS frames ${h.ws_frames}${h.ws_frames === 0 ? " (DOM fallback)" : ""}`
+        : "feed n/a";
+      return `
+        <div class="card">
+          <h2>${name.toUpperCase()} health
+            <span class="pill ${h.healthy ? "on" : (alerts.length ? "danger" : "off")}">${h.healthy ? "healthy" : (h.state || "—")}</span>
+            <span class="pill ${h.dry_run ? "off" : "on"}">${h.mode || (h.dry_run ? "dry" : "live")}</span>
+          </h2>
+          <div class="grid" style="grid-template-columns:1fr 1fr 1fr; gap:0.5rem;">
+            <div><div class="label">Settled acc</div><div class="value sm ${gateClass(h.settled_n >= 100 && h.settled_accuracy > 95 ? "passing" : "collecting")}">${pct(h.settled_accuracy)}%</div><div class="meta">${h.settled_n||0} settled</div></div>
+            <div><div class="label">Invalid rate</div><div class="value sm ${Number(h.invalid_rate)>20?"bad":""}">${pct(h.invalid_rate)}%</div><div class="meta">pending ${h.pending||0} · opens ${h.open_count||0}</div></div>
+            <div><div class="label">Feed</div><div class="value sm">${feedBits}</div><div class="meta">${ageLabel(h.updated_at)}</div></div>
+          </div>
+          ${alerts.length ? `<div class="note" style="color:var(--bad)">Alerts: ${alerts.join(", ")}</div>` : `<div class="note">No alerts</div>`}
+        </div>`;
+    }
+
+    function render(data) {
+      const displayTime = { timeZone: data.stats_timezone };
+      document.getElementById("updated").textContent = "Since " +
+        new Date(data.stats_since).toLocaleString("en-GB", displayTime) + " · Updated " +
+        new Date(data.generated_at).toLocaleTimeString("en-GB", displayTime);
+      const a = data.accuracy;
+      const demoGate = a.demo.gate;
+      const desk = data.agent_desk || {};
+      const dh = data.desk_health || {};
+      const comparison = Object.entries(data.meta_comparison || {});
+      const comparisonPanel = document.getElementById("metaComparison");
+      comparisonPanel.hidden = !comparison.length;
+      comparisonPanel.innerHTML = comparison.length ? `
+        <h2>Meta-gate results</h2>
+        <div class="meta">Net P/L per unit staked. Intervals resample UTC days.</div>
+        <table><thead><tr><th>Platform</th><th>Outcome source</th><th>Trades</th><th>Expectancy</th><th>95% interval</th></tr></thead>
+        <tbody>${comparison.flatMap(([platform, arms]) => [
+          ["Hypothetical ungated", arms.hypothetical_ungated],
+          ["Hypothetical gated", arms.hypothetical_gated],
+          ["Broker-settled demo", arms.broker_settled]
+        ].map(([label, arm]) => `<tr><td>${platform}</td><td>${label}</td><td>${arm.n}</td>
+          <td>${arm.mean == null ? "—" : arm.mean.toFixed(4)}</td>
+          <td>${arm.ci ? arm.ci.map(n => n.toFixed(4)).join(" to ") : "Insufficient sample"}</td></tr>`)).join("")}</tbody></table>
+      ` : "";
+      document.getElementById("deskHealth").innerHTML =
+        renderHealthCard("quotex", dh.quotex) + renderHealthCard("binance", dh.binance);
+
+      const alive = !!desk.bot_alive;
+      const activePlat = desk.active_platform || "—";
+      const bn = a.binance_demo || {};
+      const bnGate = bn.gate || { status: "collecting", detail: "No Binance demo trades yet" };
+      document.getElementById("banner").innerHTML = alive
+        ? `<div class="banner ok"><span class="pulse"></span><strong>${(activePlat+"").toUpperCase()}</strong> desk is running.</div>`
+        : `<div class="banner"><strong>Desk is stopped</strong> — buys already placed keep TP sell orders on Binance, but stop-loss / timeout sells and learning need the desk running.<br/>
+           Terminal 2: <code>python -m agents.orchestrator --platform binance --live-demo</code>
+           ${desk.hint ? "<br/>" + desk.hint : ""}</div>`;
+
+      document.getElementById("equityCard").innerHTML = `
+        <h2>Equity curve (${desk.equity_platform || "demo"} ledger)</h2>
+        ${equitySvg(desk.equity_curve || [])}
+      `;
+      document.getElementById("liveLog").innerHTML = `
+        <h2>Live event log (new activity)</h2>
+        <div class="logbox">${(desk.events || []).slice(0, 40).map((e) =>
+          `${(e.ts||"").toString().slice(11,19)}  [${e.kind}]  ${e.message}`
+        ).join("\\n") || "No events yet — start the orchestrator without --once."}</div>
+      `;
+
+      document.getElementById("totals").innerHTML = `
+        <div class="card"><div class="label">Binance demo</div><div class="value ${gateClass(bnGate.status)}">${pct(bn.accuracy_percent)}%</div><div class="meta">${bn.wins||0}W / ${bn.losses||0}L · ${bn.evaluated||0} settled · P/L ${bn.net_pnl == null ? "fees unknown" : money(bn.net_pnl)}</div></div>
+        <div class="card"><div class="label">Quotex demo</div><div class="value ${gateClass(demoGate.status)}">${pct(a.demo.accuracy_percent)}%</div><div class="meta">${a.demo.wins}W / ${a.demo.losses}L</div></div>
+        <div class="card"><div class="label">Active desk</div><div class="value sm">${(activePlat+"").toUpperCase()}</div><div class="meta">${alive ? "scanning now" : "stopped"} · chaos filter relaxed for learning</div></div>
+        <div class="card"><div class="label">Real money</div><div class="value sm ${gateClass("locked")}">${data.safety.allow_live_trading ? "ALLOWED" : "LOCKED"}</div><div class="meta">Binance ${data.safety.binance_demo ? "DEMO" : (data.safety.binance_testnet ? "TESTNET" : "?")}</div></div>
+      `;
+
+      document.getElementById("accuracy").innerHTML =
+        renderGate(
+          "Binance demo Spot",
+          bnGate,
+          bn.accuracy_percent,
+          `<div class="note">${bn.formula || "Binance demo Spot"}. Settled ${bn.evaluated||0} · P/L ${bn.net_pnl == null ? "fees unknown" : money(bn.net_pnl)}. Stays at 0 until a BUY fills on demo.</div>`
+        ) +
+        renderGate(
+          "Quotex demo",
+          a.demo.gate,
+          a.demo.accuracy_percent,
+          `<h3>Session performance</h3>
+           <div class="grid" style="grid-template-columns:1fr 1fr; gap:0.5rem;">
+             <div class="meta">Profit factor <strong>${money(a.how_well.profit_factor)}</strong></div>
+             <div class="meta">Max drawdown <strong>${money(a.how_well.max_drawdown)}</strong></div>
+             <div class="meta">Avg win <strong class="side-call">${money(a.how_well.avg_win)}</strong></div>
+             <div class="meta">Avg loss <strong class="side-put">${money(a.how_well.avg_loss)}</strong></div>
+           </div>
+           <div class="note">${a.demo.formula}.</div>`
+        );
+
+      const ledgerAcc = desk.ledger_accuracy || {};
+      const allAcc = ledgerAcc.all || {};
+      const bnAcc = ledgerAcc.binance || {};
+      const qxAcc = ledgerAcc.quotex || {};
+      const qxHb = (desk.heartbeats || {}).quotex || {};
+      const bnHb = (desk.heartbeats || {}).binance || {};
+      const activeHb = activePlat === "binance" ? bnHb : qxHb;
+      document.getElementById("agentDesk").innerHTML = `
+        <h2>Sentinel Desk (multi-agent)</h2>
+        <div class="meta" style="margin-bottom:0.5rem;">
+          Active: <strong>${(activePlat||"—").toUpperCase()}</strong>
+          · Heartbeat: <strong>${activeHb.state || "stopped"}</strong>
+          ${activeHb.last_signal ? " · last " + (activeHb.last_signal.asset||"") + " " + (activeHb.last_signal.side||"") + " gate=" + (activeHb.last_signal.gate||"") + ((activeHb.last_signal.flat_voters||[]).length ? " (" + activeHb.last_signal.flat_voters.join(", ") + ")" : "") : ""}
+          · ${ageLabel(activeHb.updated_at)}
+        </div>
+        <div class="meta" style="margin-bottom:0.5rem;">
+          Binance ledger: <strong>${pct(bnAcc.accuracy_percent)}%</strong> (${bnAcc.wins||0}W/${bnAcc.losses||0}L)
+          · Quotex ledger: <strong>${pct(qxAcc.accuracy_percent)}%</strong> (${qxAcc.wins||0}W/${qxAcc.losses||0}L)
+        </div>
+        <div class="meta" style="margin-bottom:0.6rem;">
+          Ledger accuracy <strong>${pct(allAcc.accuracy_percent)}%</strong>
+          (${allAcc.wins || 0}W / ${allAcc.losses || 0}L · ${allAcc.evaluated || 0} settled)
+          · Open trades <strong>${(desk.open_trades || []).length}</strong>
+        </div>
+        <div class="grid" style="grid-template-columns:repeat(3,1fr); gap:0.5rem; margin-bottom:0.75rem;">
+          ${Object.entries(desk.regime_stats || {}).map(([reg, st]) => `
+            <div class="meta">Regime <strong>${reg}</strong>: ${st.approved || 0} approved / ${st.rejected || 0} rejected</div>
+          `).join("") || '<div class="meta">No agent decisions yet — run: python -m agents.orchestrator --platform quotex --replay data/sample_eurusd_1m.csv --once</div>'}
+        </div>
+        <h3>Recent gate decisions</h3>
+        <div style="max-height:280px; overflow:auto;">
+          <table>
+            <thead><tr><th>Time</th><th>Plat</th><th>Asset</th><th>Side</th><th>Conf</th><th>Gate</th><th>Regime</th><th>LLM</th><th>Votes</th></tr></thead>
+            <tbody>
+              ${(desk.decisions || []).map((d) => `
+                <tr>
+                  <td>${(d.ts || "").toString().slice(0,19)}</td>
+                  <td>${d.platform || ""}</td>
+                  <td>${d.asset || ""}</td>
+                  <td class="${sideClass(d.side)}">${d.side || ""}</td>
+                  <td>${pct(d.confidence)}</td>
+                  <td>${d.gate_action || ""} · ${d.gate_reason || ""}</td>
+                  <td>${d.regime || ""}</td>
+                  <td>${reviewLabels[d.llm_review] || (d.llm_veto ? "Vetoed" : "—")}</td>
+                  <td>${(d.votes || []).map((v) => v.agent + ":" + v.side + "(" + Number(v.confidence||0).toFixed(2) + ")").join(" · ") || "—"}</td>
+                </tr>
+              `).join("") || '<tr><td colspan="9">No decisions logged yet</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        <h3>Open / watched trades</h3>
+        <div style="max-height:140px; overflow:auto;">
+          <table>
+            <thead><tr><th>Key</th><th>Asset</th><th>Side</th><th>Stake</th><th>Expiry</th></tr></thead>
+            <tbody>
+              ${(desk.open_trades || []).map((t) => `
+                <tr>
+                  <td>${(t.idempotency_key || "").toString().slice(0,40)}</td>
+                  <td>${t.asset || ""}</td>
+                  <td class="${sideClass(t.direction)}">${t.direction || ""}</td>
+                  <td>${money(t.stake)}</td>
+                  <td>${(t.expiry_at || "").toString().slice(0,19)}</td>
+                </tr>
+              `).join("") || '<tr><td colspan="5">No open trades</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      `;
+
+      const live = data.live || {};
+      const hearts = live.bot_heartbeats || {};
+      const qx = hearts.quotex;
+      const bnHbLive = hearts.binance;
+      const pulse = (hb) => {
+        if (!hb || !hb.updated_at) return "off";
+        const sec = (Date.now() - new Date(hb.updated_at).getTime()) / 1000;
+        return sec < 45 ? "" : "idle";
+      };
+
+      document.getElementById("live").innerHTML = `
+        <h2><span class="pulse"></span>Real-time monitor</h2>
+        <div class="meta" style="margin-bottom:0.75rem;">
+          Possible setups now: <strong>${live.actionable_count || 0}</strong>
+          · Quotex bot <span class="pulse ${pulse(qx)}"></span>${qx ? (qx.state || "running") + " (" + ageLabel(qx.updated_at) + ")" : "not running"}
+          · Binance bot <span class="pulse ${pulse(bnHbLive)}"></span>${bnHbLive ? (bnHbLive.state || "running") + " (" + ageLabel(bnHbLive.updated_at) + ")" : "not running"}
+        </div>
+        ${(qx && qx.last_signal) ? `<div class="note">Last Quotex signal: <span class="${sideClass(qx.last_signal.side)}">${qx.last_signal.side}</span> ${qx.last_signal.asset || ""} — ${qx.last_signal.reason || qx.last_signal.gate || ""}</div>` : ""}
+        <h3>Possible / scanned setups</h3>
+        <div style="max-height:260px; overflow:auto;">
+          <table>
+            <thead><tr><th>Asset</th><th>Signal</th><th>RSI</th><th>EMA fast/slow</th><th>Close</th><th>Reason</th></tr></thead>
+            <tbody>
+              ${(live.all_scans || []).map((s) => `
+                <tr>
+                  <td>${s.asset || ""}</td>
+                  <td class="${sideClass(s.side)}">${s.side || ""}</td>
+                  <td>${s.rsi ?? "—"}</td>
+                  <td>${s.ema_fast ?? "—"} / ${s.ema_slow ?? "—"}</td>
+                  <td>${s.last_close ?? "—"}</td>
+                  <td>${s.reason || ""}</td>
+                </tr>
+              `).join("") || '<tr><td colspan="6">No candle data to scan yet — run sample generator or bot with candles</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+        <div class="note">CALL/PUT rows are actionable setups the strategy would consider. FLAT means no trade right now. Demo only.</div>
+      `;
+
+      const s = data.safety;
+      document.getElementById("safety").innerHTML = `
+        <h2>Safety & mode</h2>
+        <span class="pill ${s.allow_live_trading ? "danger" : "on"}">allow_live=${s.allow_live_trading}</span>
+        <span class="pill ${s.trading_enabled ? "on" : "off"}">trading_enabled=${s.trading_enabled}</span>
+        <span class="pill ${s.emergency_stop ? "danger" : "on"}">emergency_stop=${s.emergency_stop}</span>
+        <span class="pill on">quotex=${s.quotex_mode}</span>
+        <span class="pill ${s.quotex_dry_run ? "on" : "off"}">Quotex ${qx && typeof qx.dry_run === "boolean" ? (qx.dry_run ? "paper only" : "demo execution") : (s.quotex_dry_run ? "default dry-run" : "default demo execution")}</span>
+        <span class="pill on">binance_testnet=${s.binance_testnet}</span>
+      `;
+
+      document.getElementById("platforms").innerHTML = Object.values(data.platforms).map((p) => `
+        <article class="card">
+          <h2>${p.platform.toUpperCase()}</h2>
+          <div class="grid" style="grid-template-columns:1fr 1fr; margin-bottom:0.75rem;">
+            <div><div class="label">Accuracy</div><div class="value ${gateClass((p.demo_gate||{}).status)}" style="font-size:1.2rem">${pct(p.accuracy_percent)}%</div></div>
+            <div><div class="label">Net P/L</div><div class="value ${cls(p.net_pnl)}" style="font-size:1.2rem">${p.net_pnl == null ? "Fees unknown" : money(p.net_pnl)}</div></div>
+            <div><div class="label">Wins / Losses</div><div class="value" style="font-size:1.1rem">${p.wins} / ${p.losses}</div></div>
+            <div><div class="label">Max DD</div><div class="value" style="font-size:1.1rem">${money(p.max_drawdown)}</div></div>
+          </div>
+          <div class="meta">${(p.demo_gate && p.demo_gate.label) || ""} · PF ${money(p.profit_factor)}</div>
+          ${p.platform === "binance" ? `<div class="meta">Gross P/L ${money(p.gross_pnl)} USDT · Verified net ${money(p.verified_net_pnl)} USDT · Missing fees on ${p.fees_missing} settled</div>` : ""}
+          <div class="meta">Trades ${p.trades} · Pending ${p.pending} · Invalid ${p.invalids}</div>
+          <div style="margin-top:0.8rem; max-height:220px; overflow:auto;">
+            <table>
+              <thead><tr><th>Time</th><th>Asset</th><th>Entry</th><th>Review</th><th>Result</th><th>P/L</th></tr></thead>
+              <tbody>
+                ${(p.recent || []).slice().reverse().map((r) => `
+                  <tr>
+                    <td>${(r.timestamp || "").toString().slice(0,19)}</td>
+                    <td>${r.asset || ""}</td>
+                    <td class="${sideClass(r.direction)}">${r.direction || ""}</td>
+                    <td>${r.entry_review || "—"}</td>
+                    <td>${r.result || ""}${p.platform === "binance" && ["win", "loss", "flat"].includes(r.result) ? " · sold" : ""}</td>
+                    <td class="${cls(r.pnl)}">${money(r.pnl)}${r.fees_missing ? " gross" : ""}</td>
+                  </tr>
+                `).join("") || '<tr><td colspan="6">No trades logged yet</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </article>
+      `).join("");
+    }
+
+    async function refresh() {
+      try {
+        const res = await fetch("/api/status");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        render(data);
+      } catch (err) {
+        const el = document.getElementById("banner");
+        if (el) {
+          el.innerHTML = `<div class="banner"><strong>Dashboard API error:</strong> ${String(err.message || err)}<br/>
+            Is Terminal 1 running <code>python -m dashboard.app</code>? Then click Refresh.</div>`;
+        }
+        console.error("dashboard refresh failed", err);
+      }
+    }
+    async function stopBot() {
+      if (!confirm("Set emergency_stop=true and trading_enabled=false?")) return;
+      await fetch("/api/emergency-stop", { method: "POST" });
+      await refresh();
+    }
+    refresh();
+    setInterval(refresh, 2000);
+  </script>
+</body>
+</html>
