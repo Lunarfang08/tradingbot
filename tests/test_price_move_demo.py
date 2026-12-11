@@ -138,7 +138,8 @@ def test_price_demo_does_not_trade_across_a_feed_gap_or_emergency_stop(demo):
     desk.binance_exchange.create_market_buy_order.assert_not_called()
 
 
-@pytest.mark.parametrize("args", [[], ["--continuous-demo"], ["--live-demo"]])
+@pytest.mark.parametrize("args", [[], ["--continuous-demo"], ["--live-demo"],
+                                  ["--live-demo", "--demo-target", "20"]])
 def test_main_uses_price_demo_without_llm_keys(args, tmp_path, monkeypatch):
     from shared import process_lock
 

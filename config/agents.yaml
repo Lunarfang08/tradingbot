@@ -16,7 +16,9 @@ price_move_demo:
   agent:
     # Promote each desk to reversal only after its forward paper comparison.
     entry_mode: {quotex: price_move, binance: price_move}
-    min_profit_probability: 0.75
+    # 0 = do not block on rolling win-rate (0.75 + Wilson + net-PnL>0 was locking
+    # all Binance/Quotex demo entries while historical net was slightly negative).
+    min_profit_probability: 0
     target_entries: 7  # reporting only
     daily_loss_limit_usd: 5
     lookback_seconds: 60

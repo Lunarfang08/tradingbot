@@ -67,12 +67,5 @@ def classify_alert(reason: str | None, gate: str | None = None) -> str | None:
         return ALERT_LLM_DOWN
     if "settlement" in r or "unresolved" in r or g == "invalid":
         return ALERT_SETTLEMENT
-    if g in {
-        "waiting_price_move",
-        "below_move_threshold",
-        "below_profit_probability",
-        "waiting_price",
-        "no_setup",
-    }:
-        return ALERT_NO_SETUP
+    # Idle / selective gates (no_setup, waiting_*, below_move_*) are status, not alerts.
     return None

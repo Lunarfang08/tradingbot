@@ -1692,7 +1692,9 @@ def main() -> int:
         if args.once:
             parser.error("Demo orders require continuous exit monitoring; omit --once")
         config = load_yaml("config/agents.yaml")
-        price_move_demo = not args.demo_target and bool(config.get("price_move_demo"))
+        # price_move_demo is the configured fill path for live-demo (incl. --demo-target).
+        # Selective council runs only when price_move_demo is absent from agents.yaml.
+        price_move_demo = bool(config.get("price_move_demo"))
         if not price_move_demo:
             try:
                 validate_llm_environment(config, args.platform)
