@@ -109,6 +109,14 @@ class Desk:
             )
             if self.price_move_demo:
                 self.assets = [*self.assets, *self.price_move_demo.get("quotex_otc_assets", [])]
+            # Dashboard currency picker overrides config when set.
+            try:
+                from shared.desk_controls import effective_assets, read_operator_controls
+
+                if (read_operator_controls().get("assets") or {}).get("quotex"):
+                    self.assets = effective_assets("quotex")
+            except Exception:  # noqa: BLE001
+                pass
             desk_plat = self.agents_cfg.get("platforms", {}).get("quotex", {}) or {}
             if desk_plat.get("min_confidence") is not None:
                 min_conf = max(min_conf, float(desk_plat["min_confidence"]))
@@ -122,6 +130,13 @@ class Desk:
             self.assets = self.agents_cfg.get("platforms", {}).get("binance", {}).get("pairs") or self.platform_cfg.get(
                 "pairs", ["BTC/USDT"]
             )
+            try:
+                from shared.desk_controls import effective_assets, read_operator_controls
+
+                if (read_operator_controls().get("assets") or {}).get("binance"):
+                    self.assets = effective_assets("binance")
+            except Exception:  # noqa: BLE001
+                pass
             desk_plat = {
                 **(self.agents_cfg.get("platforms", {}).get("binance", {}) or {}),
                 "exits": self.platform_cfg.get("exits", {}),
@@ -400,20 +415,53 @@ class Desk:
             learn_info.get("updated"),
         )
 
-    def _reload_learned_weights(self) -> None:
+    def _refresh_selected_assets(self) -> None:
+        """Apply dashboard currency selection (operator_controls.json)."""
+        from shared.desk_controls import effective_assets
+
+        selected = effective_assets(self.platform)
+        if selected and list(selected) != list(self.assets):
+            logger.info("Assets updated via dashboard: %s -> %s", self.assets, selected)
+            self.assets = list(selected)
+
+    def _refresh_confidence_threshold(self) -> None:
+        """Re-read thresholds from config + dashboard operator overrides (no desk restart)."""
+        from shared.desk_controls import effective_min_confidence, effective_move_threshold_bps, read_operator_controls
+
         self.weights = _load_weights()
-        if self.weights.get("min_confidence") is not None:
-            self.base_min_confidence = max(float(self.weights["min_confidence"]), float(self.agents_cfg.get("min_confidence", 0)), float(self.agents_cfg.get("platforms", {}).get(self.platform, {}).get("min_confidence", 0)))
+        new_base = float(effective_min_confidence())
+        if abs(new_base - float(self.base_min_confidence)) >= 1e-6:
+            logger.info("Confidence threshold updated via dashboard/config: %.2f -> %.2f", self.base_min_confidence, new_base)
+        self.base_min_confidence = new_base
+        self.gate.min_confidence = self.risk.effective_min_confidence(self.base_min_confidence)
+        if self.price_move_demo:
+            refreshed = self.agents_cfg.get("price_move_demo")
+            if isinstance(refreshed, dict):
+                self.price_move_demo = refreshed
+                if self.demo_agent is not None:
+                    agent_cfg = dict(refreshed.get("agent") or {})
+                    move = effective_move_threshold_bps()
+                    agent_cfg["min_move_bps"] = {
+                        **(agent_cfg.get("min_move_bps") or {}),
+                        **move,
+                    }
+                    # Keep ask/review floors aligned when operator sets confidence.
+                    op = read_operator_controls()
+                    if op.get("min_confidence") is not None:
+                        self.demo_agent.oracle.cfg["min_confidence_to_ask"] = float(op["min_confidence"])
+                    self.demo_agent.cfg = {**self.demo_agent.cfg, **agent_cfg}
+
+    def _reload_learned_weights(self) -> None:
+        self._refresh_confidence_threshold()
         voters = self.weights.get("voters")
-        if isinstance(voters, dict) and voters:
+        if isinstance(voters, dict) and voters and self.council is not None:
             total = sum(float(v) for v in voters.values()) or 1.0
             self.council.weights = {k: float(v) / total for k, v in voters.items()}
-        self.gate.min_confidence = self.risk.effective_min_confidence(self.base_min_confidence)
         logger.info(
             "Reloaded weights v%s min_conf_base=%.2f voters=%s",
             self.weights.get("version"),
             self.base_min_confidence,
-            self.council.weights,
+            getattr(self.council, "weights", None),
         )
 
     def _candles(self, asset: str) -> tuple[pd.DataFrame | None, pd.DataFrame | None]:
@@ -1156,6 +1204,9 @@ class Desk:
                     self.candidates.gate.cfg["kill_switch"] = bool(self.agents_cfg.get("meta_gate", {}).get("kill_switch"))
                 self.market.cfg = self.agents_cfg.get("regime", {}) or {}
                 self.market.session_cfg = self.agents_cfg.get("session", {}) or {}
+                # Pick up dashboard threshold / asset edits without restarting the desk.
+                self._refresh_confidence_threshold()
+                self._refresh_selected_assets()
                 if self.platform == "binance":
                     self.platform_cfg = load_binance()
                     if self.council is not None:

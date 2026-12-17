@@ -5,16 +5,26 @@ from __future__ import annotations
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-
 from shared.config_loader import load_env, load_shared
+from shared.desk_controls import (
+    clear_emergency_stop,
+    controls_snapshot,
+    set_assets,
+    set_min_confidence,
+    set_move_threshold_bps,
+    set_trading_enabled,
+    start_service,
+    stop_service,
+)
 from shared.stats import agent_desk_payload, dashboard_payload
 
 load_env()
@@ -22,6 +32,24 @@ SESSION_STARTED_AT = datetime.now(timezone.utc)
 app = FastAPI(title="RAFLAY Trading Dashboard", version="0.1.0")
 STATIC = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
+
+
+class ThresholdBody(BaseModel):
+    min_confidence: float = Field(..., ge=0.20, le=0.95)
+
+
+class MoveThresholdBody(BaseModel):
+    quotex: float | None = Field(default=None, ge=0.05, le=50)
+    binance: float | None = Field(default=None, ge=0.05, le=50)
+
+
+class TradingBody(BaseModel):
+    enabled: bool
+
+
+class AssetsBody(BaseModel):
+    quotex: list[str] | None = None
+    binance: list[str] | None = None
 
 
 @app.get("/")
@@ -48,6 +76,69 @@ def health():
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "platforms": desk_health_strip(since=SESSION_STARTED_AT),
     }
+
+
+@app.get("/api/controls")
+def controls():
+    """Process + threshold snapshot for the operator control panel."""
+    return controls_snapshot()
+
+
+@app.post("/api/controls/start/{service}")
+def controls_start(service: str):
+    result = start_service(service)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "start failed")
+    return result
+
+
+@app.post("/api/controls/stop/{service}")
+def controls_stop(service: str):
+    result = stop_service(service)
+    if not result.get("ok") and result.get("errors"):
+        raise HTTPException(status_code=400, detail="; ".join(result["errors"]))
+    return result
+
+
+@app.post("/api/controls/threshold")
+def controls_threshold(body: ThresholdBody):
+    result = set_min_confidence(body.min_confidence)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "threshold update failed")
+    return result
+
+
+@app.post("/api/controls/move-threshold")
+def controls_move_threshold(body: MoveThresholdBody):
+    if body.quotex is None and body.binance is None:
+        raise HTTPException(status_code=400, detail="Provide quotex and/or binance move threshold")
+    result = set_move_threshold_bps(quotex=body.quotex, binance=body.binance)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "move threshold update failed")
+    return result
+
+
+@app.post("/api/controls/trading")
+def controls_trading(body: TradingBody):
+    result = set_trading_enabled(body.enabled)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "trading update failed")
+    return result
+
+
+@app.post("/api/controls/assets")
+def controls_assets(body: AssetsBody):
+    if body.quotex is None and body.binance is None:
+        raise HTTPException(status_code=400, detail="Provide quotex and/or binance asset lists")
+    result = set_assets(quotex=body.quotex, binance=body.binance)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "asset update failed")
+    return result
+
+
+@app.post("/api/controls/clear-emergency")
+def controls_clear_emergency():
+    return clear_emergency_stop()
 
 
 @app.post("/api/emergency-stop")
