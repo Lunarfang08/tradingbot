@@ -40,6 +40,10 @@ def load_binance() -> dict[str, Any]:
     return load_yaml("config/binance.yaml")
 
 
+def load_exness() -> dict[str, Any]:
+    return load_yaml("config/exness.yaml")
+
+
 def require_env(*keys: str) -> dict[str, str]:
     missing = [k for k in keys if not os.getenv(k)]
     if missing:

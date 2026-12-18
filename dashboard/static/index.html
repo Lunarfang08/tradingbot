@@ -274,7 +274,7 @@
     }
     .assets-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
+      grid-template-columns: 1fr 1fr 1fr;
       gap: 0.75rem;
     }
     @media (max-width: 1000px) {
@@ -371,6 +371,217 @@
       border-radius: 3px;
       padding: 0.05rem 0.3rem;
     }
+    .history-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(26, 31, 38, 0.45);
+      z-index: 40;
+      display: none;
+      align-items: stretch;
+      justify-content: flex-end;
+    }
+    .history-backdrop.open { display: flex; }
+    .history-panel {
+      width: min(960px, 100%);
+      background: var(--bg);
+      border-left: 1px solid var(--line);
+      box-shadow: -8px 0 24px rgba(0,0,0,0.08);
+      display: flex;
+      flex-direction: column;
+      max-height: 100vh;
+    }
+    .history-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 1rem;
+      padding: 1rem 1.25rem;
+      background: var(--surface);
+      border-bottom: 1px solid var(--line);
+    }
+    .history-head h2 { margin: 0; font-size: 1.05rem; }
+    .history-body {
+      padding: 1rem 1.25rem 1.5rem;
+      overflow: auto;
+      display: grid;
+      gap: 0.85rem;
+    }
+    .filters {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 0.55rem;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      padding: 0.85rem;
+    }
+    @media (max-width: 900px) {
+      .filters { grid-template-columns: 1fr 1fr; }
+    }
+    .filters label {
+      display: grid;
+      gap: 0.25rem;
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .filters select,
+    .filters input[type="date"],
+    .filters input[type="text"] {
+      font-family: "IBM Plex Mono", monospace;
+      font-size: 0.8rem;
+      color: var(--text);
+      background: var(--surface);
+      border: 1px solid var(--line-strong);
+      border-radius: 4px;
+      padding: 0.4rem 0.45rem;
+      width: 100%;
+    }
+    .filters .filter-actions {
+      display: flex;
+      align-items: end;
+      gap: 0.4rem;
+      flex-wrap: wrap;
+    }
+    .history-summary {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 0.55rem;
+    }
+    @media (max-width: 900px) {
+      .history-summary { grid-template-columns: 1fr 1fr; }
+    }
+    .history-table-wrap {
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 6px;
+      overflow: auto;
+      max-height: min(55vh, 520px);
+    }
+    .history-table-wrap table { font-size: 0.74rem; }
+    .history-table-wrap th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 0.4rem;
+      font-size: 0.8rem;
+      color: var(--muted);
+      text-transform: none;
+      letter-spacing: 0;
+      font-weight: 500;
+      margin-top: 1.35rem;
+    }
+    .check-row input { width: auto; }
+    .chat-launcher {
+      position: fixed;
+      right: 1.25rem;
+      bottom: 1.25rem;
+      z-index: 50;
+      width: 3rem;
+      height: 3rem;
+      border-radius: 999px;
+      border: 1px solid var(--accent);
+      background: var(--accent);
+      color: #fff;
+      font-size: 0.78rem;
+      font-weight: 600;
+      letter-spacing: 0.02em;
+      box-shadow: 0 8px 24px rgba(31, 78, 121, 0.28);
+      padding: 0;
+    }
+    .chat-launcher:hover { background: #183d5f; border-color: #183d5f; }
+    .chat-panel {
+      position: fixed;
+      right: 1.25rem;
+      bottom: 4.6rem;
+      z-index: 50;
+      width: min(360px, calc(100vw - 1.5rem));
+      height: min(460px, calc(100vh - 6.5rem));
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      box-shadow: 0 16px 40px rgba(26, 31, 38, 0.16);
+      display: none;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    .chat-panel.open { display: flex; }
+    .chat-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 0.75rem;
+      padding: 0.85rem 0.95rem;
+      border-bottom: 1px solid var(--line);
+      background: var(--surface-2);
+    }
+    .chat-head h2 { margin: 0; font-size: 0.95rem; }
+    .chat-messages {
+      flex: 1;
+      overflow: auto;
+      padding: 0.85rem;
+      display: flex;
+      flex-direction: column;
+      gap: 0.55rem;
+      background: #f7f8fa;
+    }
+    .chat-bubble {
+      max-width: 92%;
+      padding: 0.55rem 0.7rem;
+      border-radius: 8px;
+      font-size: 0.86rem;
+      line-height: 1.4;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .chat-bubble.bot {
+      align-self: flex-start;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      color: var(--text);
+    }
+    .chat-bubble.user {
+      align-self: flex-end;
+      background: var(--accent-soft);
+      border: 1px solid #c9d7e6;
+      color: var(--text);
+    }
+    .chat-bubble.muted { color: var(--muted); font-size: 0.8rem; }
+    .chat-form {
+      display: flex;
+      gap: 0.4rem;
+      padding: 0.7rem;
+      border-top: 1px solid var(--line);
+      background: var(--surface);
+    }
+    .chat-form input {
+      flex: 1;
+      border: 1px solid var(--line-strong);
+      border-radius: 4px;
+      padding: 0.45rem 0.6rem;
+      font: inherit;
+      font-size: 0.875rem;
+      background: var(--surface);
+      color: var(--text);
+    }
+    .chat-form input:focus {
+      outline: 2px solid rgba(31, 78, 121, 0.25);
+      border-color: var(--accent);
+    }
+    .chat-hints {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+      padding: 0 0.7rem 0.65rem;
+      background: var(--surface);
+    }
+    .chat-hints button {
+      font-size: 0.72rem;
+      padding: 0.2rem 0.45rem;
+      color: var(--muted);
+    }
   </style>
 </head>
 <body>
@@ -381,10 +592,104 @@
     </div>
     <div class="actions">
       <span class="meta" id="updated">—</span>
+      <button type="button" class="primary" onclick="openHistory()">History</button>
+      <button type="button" class="ghost" onclick="toggleChat()">Ask history</button>
       <button type="button" class="ghost" onclick="refreshAll()">Refresh</button>
       <button type="button" class="danger" onclick="stopBot()">Emergency stop</button>
     </div>
   </header>
+  <div class="chat-panel" id="chatPanel" aria-label="Trade history chat">
+    <div class="chat-head">
+      <div>
+        <h2>Trade history chat</h2>
+        <p class="note" style="margin:0.2rem 0 0">P/L, wins, losses, trade counts only</p>
+      </div>
+      <button type="button" class="ghost" onclick="toggleChat(false)">Close</button>
+    </div>
+    <div class="chat-messages" id="chatMessages">
+      <div class="chat-bubble bot muted">Ask about your ledger — e.g. “What’s my total profit today?” Off-topic questions are refused.</div>
+    </div>
+    <div class="chat-hints">
+      <button type="button" onclick="askChatHint('What is my total profit?')">Total profit</button>
+      <button type="button" onclick="askChatHint('How much loss did I have?')">Total loss</button>
+      <button type="button" onclick="askChatHint('How many trades did I do today?')">Trades today</button>
+    </div>
+    <form class="chat-form" id="chatForm" onsubmit="return sendChat(event)">
+      <input id="chatInput" type="text" maxlength="800" placeholder="Ask about your trades…" autocomplete="off" />
+      <button type="submit" class="primary" id="chatSend">Send</button>
+    </form>
+  </div>
+  <button type="button" class="chat-launcher" id="chatLauncher" onclick="toggleChat()" title="Trade history chat">Chat</button>
+  <div class="history-backdrop" id="historyBackdrop" onclick="onHistoryBackdrop(event)">
+    <aside class="history-panel" role="dialog" aria-labelledby="historyTitle" aria-modal="true">
+      <div class="history-head">
+        <div>
+          <h2 id="historyTitle">Trade history</h2>
+          <p class="note" style="margin:0.25rem 0 0">All ledger results by date · Asia/Karachi · persisted across sessions</p>
+        </div>
+        <div class="actions">
+          <button type="button" class="ghost" onclick="loadHistory()">Refresh</button>
+          <button type="button" onclick="closeHistory()">Close</button>
+        </div>
+      </div>
+      <div class="history-body">
+        <div class="filters" id="historyFilters">
+          <label>Platform
+            <select id="histPlatform">
+              <option value="">All</option>
+            </select>
+          </label>
+          <label>Result
+            <select id="histResult">
+              <option value="">All</option>
+              <option value="win">Win</option>
+              <option value="loss">Loss</option>
+              <option value="pending">Pending</option>
+              <option value="invalid">Invalid</option>
+              <option value="flat">Flat</option>
+            </select>
+          </label>
+          <label>Asset
+            <input id="histAsset" type="text" placeholder="e.g. EURUSD" />
+          </label>
+          <label>From date
+            <input id="histFrom" type="date" />
+          </label>
+          <label>To date
+            <input id="histTo" type="date" />
+          </label>
+          <div class="filter-actions">
+            <label class="check-row"><input id="histDry" type="checkbox" checked /> Include dry-run</label>
+            <button type="button" class="primary" onclick="loadHistory()">Apply</button>
+            <button type="button" class="ghost" onclick="resetHistoryFilters()">Reset</button>
+          </div>
+        </div>
+        <div class="history-summary" id="historySummary"></div>
+        <div class="card" id="historyByDate" style="padding:0.75rem 0.9rem"></div>
+        <div class="history-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Date</th>
+                <th>Time</th>
+                <th>Plat</th>
+                <th>Asset</th>
+                <th>Side</th>
+                <th>Stake</th>
+                <th>Result</th>
+                <th>P/L</th>
+                <th>Review</th>
+              </tr>
+            </thead>
+            <tbody id="historyRows">
+              <tr><td colspan="9">Open History to load trades.</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="meta" id="historyMeta">—</div>
+      </div>
+    </aside>
+  </div>
   <main>
     <section class="controls" id="controlPanel">
       <div class="controls-head">
@@ -404,23 +709,26 @@
       <div class="settings-grid">
         <div class="setting">
           <h3>Confidence threshold</h3>
-          <div class="note">How picky the bot is before taking a trade. Higher = fewer trades.</div>
+          <div class="note">Shared pickiness for Quotex, Binance, and Exness. Higher = fewer, safer trades.</div>
           <div class="row">
-            <input id="confRange" type="range" min="0.20" max="0.95" step="0.01" value="0.45" />
-            <input id="confNumber" type="number" min="0.20" max="0.95" step="0.01" value="0.45" style="width:5.2rem" />
+            <input id="confRange" type="range" min="0.20" max="0.95" step="0.01" value="0.80" />
+            <input id="confNumber" type="number" min="0.20" max="0.95" step="0.01" value="0.80" style="width:5.2rem" />
             <button type="button" class="primary" onclick="saveConfidence()">Save</button>
           </div>
-          <div class="meta" id="confHint">Typical demo range 0.35–0.70</div>
+          <div class="meta" id="confHint">Safe default 0.80 · applies to all three desks</div>
         </div>
         <div class="setting">
           <h3>Price-move threshold (bps)</h3>
-          <div class="note">Minimum price move before the demo agent considers an entry.</div>
+          <div class="note">Minimum price move before entry. Higher = safer. Exness also scales by confidence.</div>
           <div class="row">
             <label class="field">Quotex
-              <input id="moveQuotex" type="number" min="0.05" max="50" step="0.05" value="1" style="width:5.5rem" />
+              <input id="moveQuotex" type="number" min="0.05" max="50" step="0.05" value="3" style="width:5.5rem" />
             </label>
             <label class="field">Binance
-              <input id="moveBinance" type="number" min="0.05" max="50" step="0.05" value="4" style="width:5.5rem" />
+              <input id="moveBinance" type="number" min="0.05" max="50" step="0.05" value="8" style="width:5.5rem" />
+            </label>
+            <label class="field">Exness
+              <input id="moveExness" type="number" min="0.05" max="50" step="0.05" value="8" style="width:5.5rem" />
             </label>
             <button type="button" class="primary" onclick="saveMoveThreshold()">Save</button>
           </div>
@@ -458,6 +766,15 @@
           <div class="row">
             <button type="button" class="primary" onclick="saveAssets('binance')">Save Binance</button>
             <span class="meta" id="binanceAssetsHint">—</span>
+          </div>
+        </div>
+        <div class="setting">
+          <h3>Exness symbols</h3>
+          <div class="note">Hold Ctrl/Cmd to select. EA only trades when the chart symbol is selected.</div>
+          <select id="exnessAssets" class="multi" multiple size="8"></select>
+          <div class="row">
+            <button type="button" class="primary" onclick="saveAssets('exness')">Save Exness</button>
+            <span class="meta" id="exnessAssetsHint">—</span>
           </div>
         </div>
       </div>
@@ -830,7 +1147,7 @@
       }).join("");
 
       const th = c.threshold || {};
-      const conf = Number(th.min_confidence ?? 0.45);
+      const conf = Number(th.min_confidence ?? 0.80);
       const confRange = document.getElementById("confRange");
       const confNumber = document.getElementById("confNumber");
       if (document.activeElement !== confRange && document.activeElement !== confNumber) {
@@ -842,8 +1159,10 @@
       const move = c.move_threshold_bps || {};
       const mq = document.getElementById("moveQuotex");
       const mb = document.getElementById("moveBinance");
-      if (document.activeElement !== mq) mq.value = Number(move.quotex ?? 1);
-      if (document.activeElement !== mb) mb.value = Number(move.binance ?? 4);
+      const me = document.getElementById("moveExness");
+      if (document.activeElement !== mq) mq.value = Number(move.quotex ?? 3);
+      if (document.activeElement !== mb) mb.value = Number(move.binance ?? 8);
+      if (me && document.activeElement !== me) me.value = Number(move.exness ?? 8);
 
       const safety = c.safety || {};
       const tradingToggle = document.getElementById("tradingToggle");
@@ -857,6 +1176,7 @@
       const assets = c.assets || {};
       fillAssetSelect("quotexAssets", assets.quotex, "quotexAssetsHint");
       fillAssetSelect("binanceAssets", assets.binance, "binanceAssetsHint");
+      fillAssetSelect("exnessAssets", assets.exness, "exnessAssetsHint");
     }
 
     function fillAssetSelect(selectId, block, hintId) {
@@ -966,16 +1286,17 @@
     async function saveMoveThreshold() {
       const quotex = Number(document.getElementById("moveQuotex").value);
       const binance = Number(document.getElementById("moveBinance").value);
+      const exness = Number(document.getElementById("moveExness").value);
       toast("Saving price-move thresholds…");
       try {
         const res = await fetch("/api/controls/move-threshold", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ quotex, binance })
+          body: JSON.stringify({ quotex, binance, exness })
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || data.error || ("HTTP " + res.status));
-        toast("Price-move thresholds saved", "ok");
+        toast("Price-move thresholds saved (incl. Exness)", "ok");
       } catch (err) {
         toast(String(err.message || err), "err");
       }
@@ -987,10 +1308,12 @@
     }
 
     async function saveAssets(platform) {
-      const body = platform === "quotex"
-        ? { quotex: selectedOptions("quotexAssets") }
-        : { binance: selectedOptions("binanceAssets") };
-      if (!(body.quotex || body.binance || []).length) {
+      const selectId = platform === "quotex" ? "quotexAssets"
+        : platform === "binance" ? "binanceAssets"
+        : "exnessAssets";
+      const picked = selectedOptions(selectId);
+      const body = { [platform]: picked };
+      if (!picked.length) {
         toast("Select at least one currency", "err");
         return;
       }
@@ -1003,8 +1326,8 @@
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) throw new Error(data.detail || data.error || ("HTTP " + res.status));
-        const picked = (data[platform] && data[platform].selected) || [];
-        toast(platform + " set to: " + picked.join(", "), "ok");
+        const saved = (data[platform] && data[platform].selected) || picked;
+        toast(platform + " set to: " + saved.join(", "), "ok");
       } catch (err) {
         toast(String(err.message || err), "err");
       }
@@ -1050,10 +1373,210 @@
       await refreshAll();
     }
 
+    function openHistory() {
+      const el = document.getElementById("historyBackdrop");
+      el.classList.add("open");
+      loadHistory();
+    }
+
+    function closeHistory() {
+      document.getElementById("historyBackdrop").classList.remove("open");
+    }
+
+    function onHistoryBackdrop(event) {
+      if (event.target === document.getElementById("historyBackdrop")) closeHistory();
+    }
+
+    function resetHistoryFilters() {
+      document.getElementById("histPlatform").value = "";
+      document.getElementById("histResult").value = "";
+      document.getElementById("histAsset").value = "";
+      document.getElementById("histFrom").value = "";
+      document.getElementById("histTo").value = "";
+      document.getElementById("histDry").checked = true;
+      loadHistory();
+    }
+
+    function historyQuery() {
+      const params = new URLSearchParams();
+      const platform = document.getElementById("histPlatform").value;
+      const result = document.getElementById("histResult").value;
+      const asset = document.getElementById("histAsset").value.trim();
+      const from = document.getElementById("histFrom").value;
+      const to = document.getElementById("histTo").value;
+      const dry = document.getElementById("histDry").checked;
+      if (platform) params.set("platform", platform);
+      if (result) params.set("result", result);
+      if (asset) params.set("asset", asset);
+      if (from) params.set("date_from", from);
+      if (to) params.set("date_to", to);
+      params.set("include_dry_run", dry ? "true" : "false");
+      params.set("limit", "1000");
+      return params.toString();
+    }
+
+    function fillHistoryPlatformOptions(platforms, selected) {
+      const el = document.getElementById("histPlatform");
+      const current = selected || el.value || "";
+      const opts = ["<option value=\"\">All</option>"].concat(
+        (platforms || []).map((p) => `<option value="${p}" ${p === current ? "selected" : ""}>${p}</option>`)
+      );
+      el.innerHTML = opts.join("");
+      if (current && !(platforms || []).includes(current)) el.value = "";
+    }
+
+    function renderHistory(data) {
+      const summary = data.summary || {};
+      const allTime = data.all_time || {};
+      document.getElementById("historySummary").innerHTML = `
+        <div class="card"><div class="label">Matched</div><div class="value sm">${summary.total_trades || 0}</div><div class="meta">${summary.evaluated || 0} settled</div></div>
+        <div class="card"><div class="label">Wins / Losses</div><div class="value sm">${summary.wins || 0} / ${summary.losses || 0}</div><div class="meta">Acc ${pct(summary.accuracy_percent)}%</div></div>
+        <div class="card"><div class="label">Net P/L</div><div class="value sm ${cls(summary.net_pnl)}">${summary.net_pnl == null ? "fees ?" : money(summary.net_pnl)}</div><div class="meta">filtered set</div></div>
+        <div class="card"><div class="label">Pending / Invalid</div><div class="value sm">${summary.pending || 0} / ${summary.invalids || 0}</div><div class="meta">flat ${summary.flats || 0}</div></div>
+        <div class="card"><div class="label">All-time ledger</div><div class="value sm">${allTime.total_trades || 0}</div><div class="meta">${allTime.wins || 0}W / ${allTime.losses || 0}L · ${allTime.net_pnl == null ? "fees ?" : money(allTime.net_pnl)}</div></div>
+      `;
+
+      const byDate = data.by_date || [];
+      document.getElementById("historyByDate").innerHTML = `
+        <h2 style="margin-bottom:0.45rem">Results by date</h2>
+        <div style="max-height:140px; overflow:auto;">
+          <table>
+            <thead><tr><th>Date</th><th>Trades</th><th>W / L</th><th>Net P/L</th></tr></thead>
+            <tbody>
+              ${byDate.map((d) => `
+                <tr>
+                  <td><button type="button" class="ghost" style="padding:0; border:none; color:var(--accent)" onclick="filterHistoryDate('${d.date}')">${d.date}</button></td>
+                  <td>${d.trades}</td>
+                  <td>${d.wins} / ${d.losses}</td>
+                  <td class="${cls(d.net_pnl)}">${money(d.net_pnl)}</td>
+                </tr>
+              `).join("") || '<tr><td colspan="4">No trades in this filter</td></tr>'}
+            </tbody>
+          </table>
+        </div>
+      `;
+
+      fillHistoryPlatformOptions((data.available || {}).platforms, (data.filters || {}).platform);
+
+      document.getElementById("historyRows").innerHTML = (data.trades || []).map((t) => `
+        <tr>
+          <td>${t.date || "—"}</td>
+          <td>${t.time_local || "—"}</td>
+          <td>${t.platform || ""}</td>
+          <td>${t.asset || ""}</td>
+          <td class="${sideClass(t.direction)}">${t.direction || ""}</td>
+          <td>${money(t.stake)}</td>
+          <td>${t.result || ""}${t.dry_run ? " · dry" : ""}</td>
+          <td class="${cls(t.pnl)}">${money(t.pnl)}${t.fees_missing ? " gross" : ""}</td>
+          <td>${t.entry_review || "—"}</td>
+        </tr>
+      `).join("") || '<tr><td colspan="9">No trades match these filters</td></tr>';
+
+      document.getElementById("historyMeta").textContent =
+        `Showing ${data.returned || 0} of ${data.total_matched || 0} matched · ledger keeps all ${allTime.total_trades || 0} results · ${data.timezone || ""}`;
+    }
+
+    function filterHistoryDate(date) {
+      document.getElementById("histFrom").value = date;
+      document.getElementById("histTo").value = date;
+      loadHistory();
+    }
+
+    async function loadHistory() {
+      const meta = document.getElementById("historyMeta");
+      meta.textContent = "Loading history…";
+      try {
+        const res = await fetch("/api/history?" + historyQuery());
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        renderHistory(data);
+      } catch (err) {
+        meta.textContent = "History failed: " + (err.message || err);
+        document.getElementById("historyRows").innerHTML =
+          `<tr><td colspan="9">Could not load history. Is the dashboard running?</td></tr>`;
+      }
+    }
+
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        closeHistory();
+        toggleChat(false);
+      }
+    });
+
     const confRange = document.getElementById("confRange");
     const confNumber = document.getElementById("confNumber");
     confRange.addEventListener("input", () => { confNumber.value = Number(confRange.value).toFixed(2); });
     confNumber.addEventListener("input", () => { confRange.value = confNumber.value; });
+
+    const chatHistory = [];
+    let chatBusy = false;
+
+    function toggleChat(force) {
+      const panel = document.getElementById("chatPanel");
+      const open = force === undefined ? !panel.classList.contains("open") : !!force;
+      panel.classList.toggle("open", open);
+      if (open) {
+        const input = document.getElementById("chatInput");
+        setTimeout(() => input && input.focus(), 50);
+      }
+    }
+
+    function appendChat(role, text, muted) {
+      const box = document.getElementById("chatMessages");
+      const el = document.createElement("div");
+      el.className = "chat-bubble " + (role === "user" ? "user" : "bot") + (muted ? " muted" : "");
+      el.textContent = text;
+      box.appendChild(el);
+      box.scrollTop = box.scrollHeight;
+    }
+
+    function askChatHint(text) {
+      const input = document.getElementById("chatInput");
+      input.value = text;
+      toggleChat(true);
+      sendChat(new Event("submit"));
+    }
+
+    async function sendChat(event) {
+      if (event && event.preventDefault) event.preventDefault();
+      if (chatBusy) return false;
+      const input = document.getElementById("chatInput");
+      const message = (input.value || "").trim();
+      if (!message) return false;
+      input.value = "";
+      appendChat("user", message);
+      const prior = chatHistory.slice(-6);
+      chatBusy = true;
+      document.getElementById("chatSend").disabled = true;
+      appendChat("bot", "Checking ledger…", true);
+      const pending = document.getElementById("chatMessages").lastElementChild;
+      try {
+        const res = await fetch("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ message, history: prior }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const detail = typeof data.detail === "string" ? data.detail : (data.detail && data.detail[0] && data.detail[0].msg) || ("HTTP " + res.status);
+          throw new Error(detail);
+        }
+        const reply = data.reply || "No reply.";
+        if (pending) pending.remove();
+        appendChat("bot", reply);
+        chatHistory.push({ role: "user", content: message });
+        chatHistory.push({ role: "assistant", content: reply });
+      } catch (err) {
+        if (pending) pending.remove();
+        appendChat("bot", "Chat unavailable: " + (err.message || err), true);
+      } finally {
+        chatBusy = false;
+        document.getElementById("chatSend").disabled = false;
+        input.focus();
+      }
+      return false;
+    }
 
     refreshAll();
     setInterval(refreshAll, 2500);

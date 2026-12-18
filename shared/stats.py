@@ -521,6 +521,157 @@ def desk_health_strip(*, since: datetime | None = None) -> dict[str, Any]:
     return out
 
 
+def _local_trade_stamp(value: Any) -> pd.Timestamp | None:
+    try:
+        stamp = pd.Timestamp(value)
+        if pd.isna(stamp):
+            return None
+        stamp = stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
+        return stamp.tz_convert(DASHBOARD_TZ)
+    except (TypeError, ValueError):
+        return None
+
+
+def _history_trade_row(row: dict[str, Any]) -> dict[str, Any]:
+    extra = _trade_extra(row)
+    stamp = _local_trade_stamp(row.get("ts") or row.get("timestamp"))
+    result = str(row.get("result") or "").lower()
+    return {
+        "id": row.get("id"),
+        "timestamp": row.get("ts") or row.get("timestamp"),
+        "date": stamp.date().isoformat() if stamp is not None else None,
+        "time_local": stamp.strftime("%H:%M:%S") if stamp is not None else None,
+        "platform": row.get("platform") or "",
+        "asset": row.get("asset") or "",
+        "direction": row.get("direction") or "",
+        "expiry": row.get("expiry") or "",
+        "stake": _safe_float(row.get("stake")),
+        "payout": _safe_float(row.get("payout")),
+        "entry_price": row.get("entry_price"),
+        "result": result,
+        "pnl": _safe_float(row.get("pnl")),
+        "reason": row.get("reason") or "",
+        "bar_time": row.get("bar_time") or "",
+        "idempotency_key": row.get("idempotency_key") or "",
+        "dry_run": bool(extra.get("dry_run")),
+        "entry_review": extra.get("entry_review"),
+        "fees_missing": _fee_unknown({**row, "result": result}),
+    }
+
+
+def _summarize_history(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    wins = sum(1 for r in rows if r.get("result") == "win")
+    losses = sum(1 for r in rows if r.get("result") == "loss")
+    pending = sum(1 for r in rows if r.get("result") in {"pending", ""})
+    invalids = sum(1 for r in rows if r.get("result") == "invalid")
+    flats = sum(1 for r in rows if r.get("result") == "flat")
+    evaluated = wins + losses
+    fee_unknown = any(r.get("fees_missing") for r in rows if r.get("result") in {"win", "loss", "flat"})
+    pnls = [_safe_float(r.get("pnl")) for r in rows]
+    return {
+        "total_trades": len(rows),
+        "wins": wins,
+        "losses": losses,
+        "pending": pending,
+        "invalids": invalids,
+        "flats": flats,
+        "evaluated": evaluated,
+        "accuracy_percent": round(wins / evaluated * 100, 2) if evaluated else 0.0,
+        "net_pnl": None if fee_unknown else round(sum(pnls), 4),
+        "gross_profit": round(sum(p for p in pnls if p > 0), 4),
+        "gross_loss": round(sum(p for p in pnls if p < 0), 4),
+    }
+
+
+def trade_history_payload(
+    *,
+    platform: str | None = None,
+    result: str | None = None,
+    asset: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    include_dry_run: bool = True,
+    limit: int = 500,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Full ledger trade history (all dates). Live dashboard views stay session/today scoped."""
+    from shared.ledger import Ledger
+
+    raw = Ledger().trades_df_rows(platform or None)
+    trades = [_history_trade_row(row) for row in raw]
+    if not include_dry_run:
+        trades = [t for t in trades if not t.get("dry_run")]
+
+    platforms = sorted({t["platform"] for t in trades if t["platform"]})
+    assets = sorted({t["asset"] for t in trades if t["asset"]})
+    results = sorted({t["result"] for t in trades if t["result"]})
+    dates = sorted({t["date"] for t in trades if t["date"]}, reverse=True)
+
+    filtered = trades
+    if platform:
+        filtered = [t for t in filtered if t["platform"] == platform]
+    if result:
+        wanted = result.lower()
+        filtered = [t for t in filtered if t["result"] == wanted]
+    if asset:
+        needle = asset.strip().upper()
+        filtered = [t for t in filtered if needle in str(t["asset"]).upper()]
+    if date_from:
+        filtered = [t for t in filtered if t["date"] and t["date"] >= date_from]
+    if date_to:
+        filtered = [t for t in filtered if t["date"] and t["date"] <= date_to]
+
+    # Newest first for the operator history table
+    filtered = sorted(
+        filtered,
+        key=lambda t: (t.get("timestamp") or "", t.get("id") or 0),
+        reverse=True,
+    )
+    limit = max(1, min(int(limit or 500), 2000))
+    offset = max(0, int(offset or 0))
+    page = filtered[offset : offset + limit]
+
+    by_date: dict[str, dict[str, Any]] = {}
+    for row in filtered:
+        day = row.get("date") or "unknown"
+        bucket = by_date.setdefault(day, {"date": day, "trades": 0, "wins": 0, "losses": 0, "net_pnl": 0.0})
+        bucket["trades"] += 1
+        if row.get("result") == "win":
+            bucket["wins"] += 1
+        elif row.get("result") == "loss":
+            bucket["losses"] += 1
+        bucket["net_pnl"] = round(bucket["net_pnl"] + _safe_float(row.get("pnl")), 4)
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "timezone": str(DASHBOARD_TZ),
+        "persisted": True,
+        "source": "ledger",
+        "filters": {
+            "platform": platform,
+            "result": result,
+            "asset": asset,
+            "date_from": date_from,
+            "date_to": date_to,
+            "include_dry_run": include_dry_run,
+            "limit": limit,
+            "offset": offset,
+        },
+        "available": {
+            "platforms": platforms,
+            "assets": assets,
+            "results": results,
+            "dates": dates,
+        },
+        "summary": _summarize_history(filtered),
+        "all_time": _summarize_history(trades),
+        "by_date": [by_date[d] for d in sorted(by_date, reverse=True)],
+        "total_matched": len(filtered),
+        "returned": len(page),
+        "trades": page,
+    }
+
+
 def dashboard_payload(*, since: datetime | None = None) -> dict[str, Any]:
     from shared.config_loader import load_binance, load_quotex, load_shared, load_yaml
 

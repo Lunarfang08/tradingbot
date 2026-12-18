@@ -12,10 +12,8 @@ from __future__ import annotations
 
 import json
 import os
-import signal
 import socket
 import subprocess
-import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -24,6 +22,15 @@ from typing import Any
 import yaml
 
 from shared.config_loader import ROOT, load_shared, load_yaml
+from shared.os_compat import (
+    IS_WINDOWS,
+    chrome_launcher_hint,
+    find_pids_listening_on_port,
+    find_pids_matching,
+    kill_process_tree,
+    pid_alive,
+    venv_python,
+)
 
 RUNTIME = ROOT / "logs" / "runtime"
 PROCESSES_PATH = RUNTIME / "processes.json"
@@ -81,6 +88,27 @@ BINANCE_PAIR_OPTIONS = [
     "LTC/USDT",
 ]
 
+# Exness MT5 symbols (cent/standard "m" suffix as used on Exness demo).
+EXNESS_ASSET_OPTIONS = [
+    "BTCUSDm",
+    "ETHUSDm",
+    "EURUSDm",
+    "GBPUSDm",
+    "USDJPYm",
+    "XAUUSDm",
+    "EURUSD",
+    "GBPUSD",
+    "USDJPY",
+    "XAUUSD",
+    "BTCUSD",
+    "ETHUSD",
+]
+
+EXNESS_CONTROLS_NAME = "raflay_desk_controls.ini"
+EXNESS_DROP_DIR = ROOT / "logs" / "exness_mt5_files"
+DEFAULT_EXNESS_MOVE_BPS = 8.0
+DEFAULT_EXNESS_ASSETS = ["BTCUSDm", "EURUSDm", "GBPUSDm", "USDJPYm"]
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -119,36 +147,9 @@ def _write_registry(data: dict[str, Any]) -> None:
     _write_json(PROCESSES_PATH, data)
 
 
-def _pid_stat(pid: int) -> str | None:
-    """Return ps state letter(s), e.g. 'S', 'R', 'Z', or None if missing."""
-    try:
-        out = subprocess.check_output(
-            ["ps", "-p", str(pid), "-o", "stat="],
-            text=True,
-            stderr=subprocess.DEVNULL,
-        ).strip()
-        return out or None
-    except Exception:  # noqa: BLE001
-        return None
-
-
 def _pid_alive(pid: int | None) -> bool:
-    """True only for a live (non-zombie) process."""
-    if not pid or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    stat = _pid_stat(int(pid))
-    if stat is None:
-        return False
-    # Zombies still accept signal 0 but are already dead.
-    if stat.startswith("Z") or "Z" in stat:
-        return False
-    return True
+    """True only for a live (non-zombie) process. Safe on Windows."""
+    return pid_alive(pid)
 
 
 def _reap_children() -> None:
@@ -210,10 +211,7 @@ def _clear_stale_lock(platform: str) -> None:
 
 
 def _python() -> str:
-    candidate = ROOT / ".venv" / "bin" / "python"
-    if candidate.exists():
-        return str(candidate)
-    return sys.executable
+    return venv_python(ROOT)
 
 
 def _log_path(service: str) -> Path:
@@ -230,14 +228,19 @@ def _spawn(service: str, cmd: list[str], *, env: dict[str, str] | None = None) -
     if env:
         full_env.update(env)
     full_env.setdefault("TELEGRAM_ENABLED", "false")
-    proc = subprocess.Popen(
-        cmd,
-        cwd=str(ROOT),
-        env=full_env,
-        stdout=log_fh,
-        stderr=subprocess.STDOUT,
-        start_new_session=True,
-    )
+    popen_kwargs: dict[str, Any] = {
+        "cwd": str(ROOT),
+        "env": full_env,
+        "stdout": log_fh,
+        "stderr": subprocess.STDOUT,
+    }
+    if IS_WINDOWS:
+        # New process group so dashboard stop can taskkill the tree.
+        if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+    else:
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
     log_fh.close()
     _POPENS[service] = proc
     registry = _read_registry()
@@ -333,18 +336,28 @@ def effective_min_confidence() -> float:
     return max(floors["agents"], floors["weights"], floors["quotex"], floors["binance"])
 
 
+def _asset_options(platform: str) -> list[str]:
+    if platform == "quotex":
+        return list(QUOTEX_ASSET_OPTIONS)
+    if platform == "binance":
+        return list(BINANCE_PAIR_OPTIONS)
+    if platform == "exness":
+        return list(EXNESS_ASSET_OPTIONS)
+    return []
+
+
 def effective_move_threshold_bps() -> dict[str, float]:
     agents = load_yaml("config/agents.yaml")
     move = ((agents.get("price_move_demo") or {}).get("agent") or {}).get("min_move_bps") or {}
     base = {
-        "quotex": float(move.get("quotex") or 1),
-        "binance": float(move.get("binance") or 4),
+        "quotex": float(move.get("quotex") or 3),
+        "binance": float(move.get("binance") or 8),
+        "exness": float(move.get("exness") or DEFAULT_EXNESS_MOVE_BPS),
     }
     op = read_operator_controls().get("min_move_bps") or {}
-    if op.get("quotex") is not None:
-        base["quotex"] = float(op["quotex"])
-    if op.get("binance") is not None:
-        base["binance"] = float(op["binance"])
+    for key in ("quotex", "binance", "exness"):
+        if op.get(key) is not None:
+            base[key] = float(op[key])
     return base
 
 
@@ -362,6 +375,8 @@ def _default_assets(platform: str) -> list[str]:
                 seen.add(a)
                 out.append(a)
         return out
+    if platform == "exness":
+        return list(DEFAULT_EXNESS_ASSETS)
     plat = (agents.get("platforms") or {}).get("binance") or {}
     return list(plat.get("pairs") or load_yaml("config/binance.yaml").get("pairs") or ["BTC/USDT", "ETH/USDT"])
 
@@ -378,6 +393,11 @@ def asset_catalog() -> dict[str, Any]:
             "selected": effective_assets("binance"),
             "hint": "Pick one or more Binance spot pairs (demo).",
         },
+        "exness": {
+            "options": list(EXNESS_ASSET_OPTIONS),
+            "selected": effective_assets("exness"),
+            "hint": "MT5 chart symbols the EA may trade. Attach EA only on selected symbols.",
+        },
     }
 
 
@@ -386,14 +406,68 @@ def effective_assets(platform: str) -> list[str]:
     op = read_operator_controls().get("assets") or {}
     selected = op.get(platform)
     if isinstance(selected, list) and selected:
-        allowed = set(QUOTEX_ASSET_OPTIONS if platform == "quotex" else BINANCE_PAIR_OPTIONS)
+        allowed = set(_asset_options(platform))
         cleaned = [str(a).strip() for a in selected if str(a).strip() in allowed]
         if cleaned:
             return cleaned
     return _default_assets(platform)
 
 
-def set_assets(*, quotex: list[str] | None = None, binance: list[str] | None = None) -> dict[str, Any]:
+def exness_desk_controls_payload() -> dict[str, Any]:
+    """Flat payload the Exness EA reads via raflay_desk_controls.ini."""
+    shared = load_shared()
+    move = effective_move_threshold_bps()
+    return {
+        "min_confidence": round(effective_min_confidence(), 4),
+        "min_move_bps": round(float(move.get("exness") or DEFAULT_EXNESS_MOVE_BPS), 4),
+        "trading_enabled": bool(shared.get("trading_enabled", False)),
+        "emergency_stop": bool(shared.get("emergency_stop", False)),
+        "assets": effective_assets("exness"),
+        "updated_at": _now(),
+    }
+
+
+def format_exness_desk_controls_ini(payload: dict[str, Any] | None = None) -> str:
+    data = payload or exness_desk_controls_payload()
+    assets = ",".join(str(a) for a in (data.get("assets") or []) if a)
+    return (
+        f"min_confidence={float(data.get('min_confidence') or 0.8):.4f}\n"
+        f"min_move_bps={float(data.get('min_move_bps') or DEFAULT_EXNESS_MOVE_BPS):.4f}\n"
+        f"trading_enabled={1 if data.get('trading_enabled') else 0}\n"
+        f"emergency_stop={1 if data.get('emergency_stop') else 0}\n"
+        f"entry_mode=agent\n"
+        f"assets={assets}\n"
+        f"updated_at={data.get('updated_at') or _now()}\n"
+    )
+
+
+def publish_exness_desk_controls(files_dirs: list[Path] | None = None) -> dict[str, Any]:
+    """Write desk filters for the MT5 EA (drop folder + optional MQL5/Files dirs)."""
+    payload = exness_desk_controls_payload()
+    text = format_exness_desk_controls_ini(payload)
+    EXNESS_DROP_DIR.mkdir(parents=True, exist_ok=True)
+    targets = [EXNESS_DROP_DIR, *(files_dirs or [])]
+    written: list[str] = []
+    for folder in targets:
+        try:
+            path = Path(folder)
+            path.mkdir(parents=True, exist_ok=True)
+            out = path / EXNESS_CONTROLS_NAME
+            out.write_text(text, encoding="utf-8")
+            written.append(str(out))
+        except OSError:
+            continue
+    # Keep a JSON mirror for the dashboard/debug.
+    _write_json(RUNTIME / "exness_desk_controls.json", payload)
+    return {"ok": True, "written": written, **payload}
+
+
+def set_assets(
+    *,
+    quotex: list[str] | None = None,
+    binance: list[str] | None = None,
+    exness: list[str] | None = None,
+) -> dict[str, Any]:
     data = read_operator_controls()
     assets = dict(data.get("assets") or {})
     if quotex is not None:
@@ -406,9 +480,15 @@ def set_assets(*, quotex: list[str] | None = None, binance: list[str] | None = N
         if not cleaned:
             return {"ok": False, "error": "Select at least one Binance pair from the list"}
         assets["binance"] = cleaned
+    if exness is not None:
+        cleaned = [a for a in exness if a in EXNESS_ASSET_OPTIONS]
+        if not cleaned:
+            return {"ok": False, "error": "Select at least one Exness symbol from the list"}
+        assets["exness"] = cleaned
     data["assets"] = assets
     data["updated_at"] = _now()
     _write_json(OPERATOR_PATH, data)
+    publish_exness_desk_controls()
     return {"ok": True, **asset_catalog()}
 
 
@@ -423,17 +503,23 @@ def controls_snapshot() -> dict[str, Any]:
             "min_confidence": round(effective_min_confidence(), 4),
             "config_floors": {k: round(v, 4) for k, v in floors.items()},
             "operator_override": read_operator_controls().get("min_confidence"),
-            "hint": "Higher = pickier (fewer trades). Lower = more trades. Typical demo range 0.35–0.70.",
+            "hint": "Applies to Quotex, Binance, and Exness. Higher = pickier. Safe default 0.80.",
         },
         "move_threshold_bps": {
             **{k: round(v, 4) for k, v in move.items()},
-            "hint": "Minimum price move (basis points) before the demo agent considers an entry.",
+            "hint": "Safe defaults: Quotex 3, Binance 8, Exness 4. Exness also scales by confidence.",
         },
         "assets": asset_catalog(),
         "safety": {
             "trading_enabled": bool(shared.get("trading_enabled", False)),
             "emergency_stop": bool(shared.get("emergency_stop", False)),
             "allow_live_trading": bool(shared.get("allow_live_trading", False)),
+        },
+        "exness_sync": {
+            "file": EXNESS_CONTROLS_NAME,
+            "drop_dir": str(EXNESS_DROP_DIR),
+            **{k: v for k, v in exness_desk_controls_payload().items() if k != "assets"},
+            "assets": effective_assets("exness"),
         },
     }
 
@@ -446,13 +532,20 @@ def start_service(service: str) -> dict[str, Any]:
         return {"ok": True, "already_running": True, **current}
 
     if service == "chrome":
-        script = ROOT / "scripts" / "start_quotex_chrome.sh"
-        if not script.exists():
-            return {"ok": False, "error": "scripts/start_quotex_chrome.sh missing"}
-        return _spawn(service, ["bash", str(script)])
+        launcher = ROOT / "scripts" / "start_quotex_chrome.py"
+        if not launcher.exists():
+            return {
+                "ok": False,
+                "error": f"Chrome launcher missing. Expected {launcher.name} ({chrome_launcher_hint()})",
+            }
+        return _spawn(service, [_python(), str(launcher)])
 
     if service == "exness":
-        return _spawn(service, [_python(), str(ROOT / "scripts" / "exness_status_bridge.py")])
+        # Bridge + Python agent desk (EA is executor-only; same careful path as Quotex/Binance).
+        launcher = ROOT / "scripts" / "run_exness_agent_desk.py"
+        if not launcher.exists():
+            return _spawn(service, [_python(), str(ROOT / "scripts" / "exness_status_bridge.py")])
+        return _spawn(service, [_python(), str(launcher)], env={"TELEGRAM_ENABLED": "false"})
 
     if service == "quotex" and not _chrome_port_open():
         return {
@@ -481,29 +574,8 @@ def start_service(service: str) -> dict[str, Any]:
     return result
 
 
-def _kill_pid(target: int, sig: int) -> bool:
-    """Kill process group first, then the PID itself. Always try both."""
-    killed = False
-    for fn in (os.killpg, os.kill):
-        try:
-            fn(target, sig)
-            killed = True
-        except ProcessLookupError:
-            pass
-        except PermissionError:
-            raise
-        except OSError:
-            pass
-    # Child workers (Playwright / Chrome helpers attached to the desk).
-    try:
-        subprocess.run(["pkill", f"-{int(sig)}", "-P", str(target)], check=False, capture_output=True)
-    except Exception:  # noqa: BLE001
-        pass
-    return killed
-
-
 def _collect_service_pids(service: str) -> list[int]:
-    """Every PID that might own this service (registry, lock, pgrep)."""
+    """Every PID that might own this service (registry, lock, process search)."""
     targets: list[int] = []
 
     def _add(pid: int | None) -> None:
@@ -523,45 +595,33 @@ def _collect_service_pids(service: str) -> list[int]:
             f"-m agents.orchestrator --platform {service}",
         ]
         for pat in patterns:
-            try:
-                out = subprocess.check_output(["pgrep", "-f", pat], text=True, stderr=subprocess.DEVNULL)
-                for line in out.splitlines():
-                    _add(int(line.strip()))
-            except Exception:  # noqa: BLE001
-                pass
+            for found in find_pids_matching(pat):
+                _add(found)
     elif service == "exness":
-        try:
-            out = subprocess.check_output(
-                ["pgrep", "-f", "exness_status_bridge"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-            )
-            for line in out.splitlines():
-                _add(int(line.strip()))
-        except Exception:  # noqa: BLE001
-            pass
+        for found in find_pids_matching("exness_status_bridge"):
+            _add(found)
+        for found in find_pids_matching("run_exness_agent_desk"):
+            _add(found)
+        for found in find_pids_matching("agents.orchestrator.*--platform exness"):
+            _add(found)
     elif service == "chrome":
-        try:
-            out = subprocess.check_output(["lsof", "-ti", "tcp:9222"], text=True, stderr=subprocess.DEVNULL)
-            for line in out.splitlines():
-                _add(int(line.strip()))
-        except Exception:  # noqa: BLE001
-            pass
+        for found in find_pids_listening_on_port(9222):
+            _add(found)
     return targets
 
 
 def stop_service(service: str) -> dict[str, Any]:
-    """Hard-stop: SIGTERM briefly, then SIGKILL. Always clear locks/registry."""
+    """Hard-stop: soft terminate briefly, then force-kill. Always clear locks/registry."""
     if service not in SERVICES:
         return {"ok": False, "error": f"unknown service: {service}"}
     errors: list[str] = []
     targets = _collect_service_pids(service)
     stopped = False
 
-    # Soft ask first (orchestrator handles SIGTERM), then force-kill quickly.
+    # Soft ask first (orchestrator handles SIGTERM on Unix; taskkill without /F on Windows).
     for target in list(targets):
         try:
-            if _kill_pid(target, int(signal.SIGTERM)):
+            if kill_process_tree(target, force=False):
                 stopped = True
         except PermissionError as exc:
             errors.append(f"pid {target}: {exc}")
@@ -581,35 +641,33 @@ def stop_service(service: str) -> dict[str, Any]:
     targets = list(dict.fromkeys(targets + _collect_service_pids(service)))
     for target in targets:
         if not _pid_alive(target):
-            # Still try SIGKILL once — clears stubborn zombies' parents sometimes.
             try:
-                _kill_pid(target, int(signal.SIGKILL))
+                kill_process_tree(target, force=True)
             except Exception:  # noqa: BLE001
                 pass
             continue
         try:
-            if _kill_pid(target, int(signal.SIGKILL)):
+            if kill_process_tree(target, force=True):
                 stopped = True
         except Exception as exc:  # noqa: BLE001
             errors.append(f"force kill {target}: {exc}")
 
-    # Belt-and-suspenders: pkill by command line.
+    # Belt-and-suspenders: match by command line again and force-kill.
     if service in {"quotex", "binance"}:
-        try:
-            subprocess.run(
-                ["pkill", "-9", "-f", f"agents.orchestrator.*--platform {service}"],
-                check=False,
-                capture_output=True,
-            )
-            stopped = True
-        except Exception:  # noqa: BLE001
-            pass
+        for found in find_pids_matching(f"agents.orchestrator.*--platform {service}"):
+            try:
+                kill_process_tree(found, force=True)
+                stopped = True
+            except Exception:  # noqa: BLE001
+                pass
     elif service == "exness":
-        try:
-            subprocess.run(["pkill", "-9", "-f", "exness_status_bridge"], check=False, capture_output=True)
-            stopped = True
-        except Exception:  # noqa: BLE001
-            pass
+        for pat in ("exness_status_bridge", "run_exness_agent_desk", "agents.orchestrator.*--platform exness"):
+            for found in find_pids_matching(pat):
+                try:
+                    kill_process_tree(found, force=True)
+                    stopped = True
+                except Exception:  # noqa: BLE001
+                    pass
 
     proc = _POPENS.pop(service, None)
     if proc is not None:
@@ -653,10 +711,16 @@ def set_min_confidence(value: float) -> dict[str, Any]:
     data["min_confidence"] = round(v, 4)
     data["updated_at"] = _now()
     _write_json(OPERATOR_PATH, data)
+    publish_exness_desk_controls()
     return {"ok": True, **controls_snapshot()["threshold"]}
 
 
-def set_move_threshold_bps(*, quotex: float | None = None, binance: float | None = None) -> dict[str, Any]:
+def set_move_threshold_bps(
+    *,
+    quotex: float | None = None,
+    binance: float | None = None,
+    exness: float | None = None,
+) -> dict[str, Any]:
     data = read_operator_controls()
     move = dict(data.get("min_move_bps") or {})
     if quotex is not None:
@@ -669,9 +733,15 @@ def set_move_threshold_bps(*, quotex: float | None = None, binance: float | None
         if not 0.05 <= b <= 50:
             return {"ok": False, "error": "binance move threshold must be between 0.05 and 50 bps"}
         move["binance"] = round(b, 4)
+    if exness is not None:
+        e = float(exness)
+        if not 0.05 <= e <= 50:
+            return {"ok": False, "error": "exness move threshold must be between 0.05 and 50 bps"}
+        move["exness"] = round(e, 4)
     data["min_move_bps"] = move
     data["updated_at"] = _now()
     _write_json(OPERATOR_PATH, data)
+    publish_exness_desk_controls()
     snap = controls_snapshot()["move_threshold_bps"]
     return {"ok": True, **snap}
 
@@ -693,6 +763,7 @@ def set_trading_enabled(enabled: bool) -> dict[str, Any]:
         }
     data["trading_enabled"] = bool(enabled)
     SHARED_PATH.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    publish_exness_desk_controls()
     return {"ok": True, "trading_enabled": bool(enabled), "emergency_stop": bool(data.get("emergency_stop"))}
 
 

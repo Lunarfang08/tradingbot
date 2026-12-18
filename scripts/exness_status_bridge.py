@@ -7,6 +7,7 @@ Polls MQL5/Files for:
 
 Publishes:
   - logs/runtime/emergency.flag → MQL5/Files/raflay_emergency.stop (when shared emergency on)
+  - dashboard desk filters → MQL5/Files/raflay_desk_controls.ini (confidence, move bps, assets, trading)
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from shared.config_loader import load_env, load_shared
+from shared.desk_controls import publish_exness_desk_controls
 from shared.emergency import EMERGENCY_FLAG, EXNESS_EMERGENCY_NAME, write_emergency_flags
 from shared.ledger import Ledger
 from shared.runtime_status import write_status
@@ -48,6 +50,10 @@ def discover_mt5_files_dirs() -> list[Path]:
             files = path / "Files"
             if files.is_dir():
                 candidates.append(files)
+        # FILE_COMMON path (EA dual-writes ticks/commands here)
+        for path in root.rglob("Terminal/Common/Files"):
+            if path.is_dir():
+                candidates.append(path)
     # De-dupe preserving order
     seen: set[str] = set()
     out: list[Path] = []
@@ -160,6 +166,10 @@ def main() -> None:
             dirs = [drop]
             logger.warning("No MT5 Files dir found; using %s", drop)
         sync_emergency(dirs)
+        try:
+            publish_exness_desk_controls(dirs)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("desk controls sync: %s", exc)
         import_status(dirs)
         imported = import_deals(dirs, ledger)
         if imported:

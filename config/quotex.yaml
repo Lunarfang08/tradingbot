@@ -22,7 +22,7 @@ stake:
 
 payout_filter:
   enabled: true
-  min_payout_percent: 80
+  min_payout_percent: 85  # prefer higher payouts; 80% needs ~55.6% WR just to break even
 
 strategy:
   rsi_period: 14
@@ -35,7 +35,7 @@ strategy:
   bollinger_filter: true
   bollinger_period: 20
   bollinger_std: 2.0
-  candle_pattern_filter: false
+  candle_pattern_filter: true  # extra confirmation — fewer but cleaner setups
 
 risk:
   martingale_enabled: false
@@ -43,8 +43,8 @@ risk:
   martingale_multiplier: 2.0
   # Must match config/agents.yaml risk (desk SSOT) — startup asserts equality.
   daily_loss_limit_usd: 5.0
-  daily_trade_limit: 30
-  consecutive_loss_stop: 3
+  daily_trade_limit: 10
+  consecutive_loss_stop: 2
 
 session:
   auto_reconnect: true
@@ -55,13 +55,14 @@ session:
   login_wait_ms: 180000
   auto_login: false  # never auto-fill the Quotex login form; sign in by hand (set true to re-enable)
   # Manual Chrome first, then bot attaches (recommended when Cloudflare loops).
-  # 1) bash scripts/start_quotex_chrome.sh
-  # 2) Sign in to DEMO in that window
-  # 3) python -m agents.orchestrator --platform quotex --live-demo
+  # macOS/Linux: bash scripts/start_quotex_chrome.sh
+  # Windows:     .\scripts\start_quotex_chrome.ps1  (or python scripts/start_quotex_chrome.py)
+  # Then sign in to DEMO and: python -m agents.orchestrator --platform quotex --live-demo
   connect_cdp: true
   cdp_url: "http://127.0.0.1:9222"
   use_system_chrome: false
-  chrome_user_data_dir: "/Users/pro2019/Desktop/tradingbot-main/logs/quotex_chrome_profile"
+  # Relative to repo root (works on Mac + Windows Contabo). Only used when use_system_chrome: true.
+  chrome_user_data_dir: "logs/quotex_chrome_profile"
   chrome_profile_directory: "Default"
 
 # UI selectors — may need retuning if Quotex updates their DOM

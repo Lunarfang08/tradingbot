@@ -74,7 +74,62 @@ class ExecutorAgent:
             return self._exec_quotex(asset, side, key, decision, stake_multiplier=stake_multiplier)
         if self.platform == "binance":
             return self._exec_binance(asset, side, key, decision, stake_multiplier=stake_multiplier)
+        if self.platform == "exness":
+            return self._exec_exness(asset, side, key, decision, stake_multiplier=stake_multiplier)
         return ExecutedOrder(False, key, side, 0, self.dry_run, "unknown_platform")
+
+    def _exec_exness(
+        self,
+        asset: str,
+        side: str,
+        key: str,
+        decision: GateDecision,
+        *,
+        stake_multiplier: float = 1.0,
+    ) -> ExecutedOrder:
+        """Approve an MT5 entry — EA places the order after reading the command file."""
+        from exness.agent_io import write_entry_command
+
+        move = decision.context.get("move_bps") if decision.context else None
+        if self.dry_run:
+            logger.info(
+                "DRY-RUN Exness %s %s conf=%.2f move=%s",
+                asset,
+                side,
+                decision.confidence,
+                move,
+            )
+            return ExecutedOrder(
+                True,
+                key,
+                side,
+                float(self.platform_cfg.get("max_lot") or 0.1),
+                True,
+                "dry_run",
+                entry_price=float((decision.context or {}).get("price") or 0) or None,
+                raw={"mode": "agent_command", "dry_run": True},
+            )
+        written = write_entry_command(
+            side=side,
+            symbol=asset,
+            command_id=key,
+            confidence=float(decision.confidence or 0),
+            move_bps=float(move) if move is not None else None,
+            reason=str(decision.reason or "agent"),
+        )
+        if not written:
+            return ExecutedOrder(False, key, side, 0, False, "exness_command_write_failed")
+        logger.info("Exness agent approved %s %s → EA command (%s file(s))", asset, side, len(written))
+        return ExecutedOrder(
+            True,
+            key,
+            side,
+            float(self.platform_cfg.get("max_lot") or 0.1),
+            False,
+            "agent_command_submitted",
+            entry_price=float((decision.context or {}).get("price") or 0) or None,
+            raw={"mode": "agent_command", "files": written, "command_id": key},
+        )
 
     def _exec_quotex(
         self,

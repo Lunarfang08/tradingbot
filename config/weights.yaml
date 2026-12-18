@@ -1,6 +1,6 @@
-version: 39
-updated_at: '2026-11-18T11:20:40.691369+00:00'
-min_confidence: 0.45
+version: 42
+updated_at: '2026-04-18T00:00:00+00:00'
+min_confidence: 0.80
 voters:
   rsi_ema_bb: 0.35
   candle_pattern: 0.15
@@ -22,3 +22,4 @@ changelog:
 - v41 min_conf=0.30 (owner request, demo data collection); mtf_alignment confirm-only
 - owner demo validation: require 0.85 confidence; online learning remains frozen
 - owner small demo execution test: min_conf=0.45; predictor and mandatory LLM review retained
+- v42 client handoff safe defaults: min_conf=0.80 (picky entries, capital preservation)

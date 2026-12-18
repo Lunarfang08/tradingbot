@@ -17,10 +17,10 @@ position:
   max_notional_usdt: 12
 
 exits:
-  # Tighter for demo learning so sells/settles happen sooner (widen later)
-  stop_loss_percent: 1.0
-  take_profit_percent: 1.5
-  trailing_stop_enabled: false
+  # Safer 1:2 reward:risk — let winners pay for losers
+  stop_loss_percent: 1.5
+  take_profit_percent: 3.0
+  trailing_stop_enabled: true
   trailing_stop_percent: 1.0
 
 orders:
@@ -30,26 +30,26 @@ orders:
 
 strategy:
   rsi_period: 14
-  # Slightly looser while collecting demo fills (tighten later)
-  rsi_oversold: 40
+  # Classic oversold — fewer false longs than the demo-collection 40 floor
+  rsi_oversold: 30
   rsi_overbought: 70
   rsi_lookback_bars: 12
   bollinger_lookback_bars: 12
   ema_fast: 9
   ema_slow: 21
-  bollinger_filter: false
+  bollinger_filter: true
   bollinger_period: 20
   bollinger_std: 2.0
-  candle_pattern_filter: false
+  candle_pattern_filter: true
   long_only: true
 
 risk:
   # Must match config/agents.yaml risk (desk SSOT) — startup asserts equality.
   daily_loss_limit_usd: 5.0
   daily_loss_limit_percent: 5.0
-  daily_trade_limit: 30
-  max_open_positions: 2
-  consecutive_loss_stop: 3
+  daily_trade_limit: 10
+  max_open_positions: 1
+  consecutive_loss_stop: 2
 
 backtest:
   fee_rate: 0.001
@@ -70,6 +70,6 @@ trend_rider:
   exit_score: 0.2857         # <= 2 of 7 bullish
   atr_stop_mult: 3.0         # protective stop = entry - 3*ATR(14, daily)
   check_seconds: 600
-  # Gate for the 15m scalper: only allow its long entries while the daily regime is not bearish.
+  # Gate for the 15m scalper: only allow longs in a clearly bullish daily regime.
   scalper_regime_gate: true
-  scalper_min_score: 0.4286  # >= 3 of 7 bullish
+  scalper_min_score: 0.5714  # >= 4 of 7 bullish (safer than 3/7)

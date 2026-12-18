@@ -8,7 +8,7 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -25,7 +25,7 @@ from shared.desk_controls import (
     start_service,
     stop_service,
 )
-from shared.stats import agent_desk_payload, dashboard_payload
+from shared.stats import agent_desk_payload, dashboard_payload, trade_history_payload
 
 load_env()
 SESSION_STARTED_AT = datetime.now(timezone.utc)
@@ -41,6 +41,7 @@ class ThresholdBody(BaseModel):
 class MoveThresholdBody(BaseModel):
     quotex: float | None = Field(default=None, ge=0.05, le=50)
     binance: float | None = Field(default=None, ge=0.05, le=50)
+    exness: float | None = Field(default=None, ge=0.05, le=50)
 
 
 class TradingBody(BaseModel):
@@ -50,6 +51,38 @@ class TradingBody(BaseModel):
 class AssetsBody(BaseModel):
     quotex: list[str] | None = None
     binance: list[str] | None = None
+    exness: list[str] | None = None
+
+
+class ChatTurn(BaseModel):
+    role: str
+    content: str
+
+    @field_validator("role")
+    @classmethod
+    def _role_ok(cls, value: str) -> str:
+        role = (value or "").strip().lower()
+        if role not in {"user", "assistant"}:
+            raise ValueError("role must be user or assistant")
+        return role
+
+    @field_validator("content")
+    @classmethod
+    def _content_ok(cls, value: str) -> str:
+        text = (value or "").strip()
+        if not text:
+            raise ValueError("content required")
+        return text[:800]
+
+
+class ChatBody(BaseModel):
+    message: str = Field(..., min_length=1, max_length=800)
+    history: list[ChatTurn] = Field(default_factory=list)
+
+    @field_validator("history")
+    @classmethod
+    def _history_cap(cls, value: list[ChatTurn]) -> list[ChatTurn]:
+        return (value or [])[-6:]
 
 
 @app.get("/")
@@ -75,6 +108,52 @@ def health():
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "platforms": desk_health_strip(since=SESSION_STARTED_AT),
+    }
+
+
+@app.get("/api/history")
+def history(
+    platform: str | None = None,
+    result: str | None = None,
+    asset: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    include_dry_run: bool = True,
+    limit: int = 500,
+    offset: int = 0,
+):
+    """Full trade history from the ledger (all dates). Filters are optional."""
+    return trade_history_payload(
+        platform=platform or None,
+        result=result or None,
+        asset=asset or None,
+        date_from=date_from or None,
+        date_to=date_to or None,
+        include_dry_run=include_dry_run,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@app.post("/api/chat")
+def chat(body: ChatBody):
+    """Trade-history chatbot — answers only from the local ledger."""
+    from dashboard.trade_chat import answer_trade_question
+
+    try:
+        result = answer_trade_question(
+            body.message,
+            history=[t.model_dump() for t in body.history],
+        )
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"Chat failed: {exc}") from exc
+    return {
+        "ok": bool(result.get("ok")),
+        "refused": bool(result.get("refused")),
+        "reply": result.get("reply") or "",
+        "today": result.get("today"),
     }
 
 
@@ -110,9 +189,9 @@ def controls_threshold(body: ThresholdBody):
 
 @app.post("/api/controls/move-threshold")
 def controls_move_threshold(body: MoveThresholdBody):
-    if body.quotex is None and body.binance is None:
-        raise HTTPException(status_code=400, detail="Provide quotex and/or binance move threshold")
-    result = set_move_threshold_bps(quotex=body.quotex, binance=body.binance)
+    if body.quotex is None and body.binance is None and body.exness is None:
+        raise HTTPException(status_code=400, detail="Provide quotex, binance, and/or exness move threshold")
+    result = set_move_threshold_bps(quotex=body.quotex, binance=body.binance, exness=body.exness)
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("error") or "move threshold update failed")
     return result
@@ -128,9 +207,9 @@ def controls_trading(body: TradingBody):
 
 @app.post("/api/controls/assets")
 def controls_assets(body: AssetsBody):
-    if body.quotex is None and body.binance is None:
-        raise HTTPException(status_code=400, detail="Provide quotex and/or binance asset lists")
-    result = set_assets(quotex=body.quotex, binance=body.binance)
+    if body.quotex is None and body.binance is None and body.exness is None:
+        raise HTTPException(status_code=400, detail="Provide quotex, binance, and/or exness asset lists")
+    result = set_assets(quotex=body.quotex, binance=body.binance, exness=body.exness)
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("error") or "asset update failed")
     return result

@@ -120,6 +120,39 @@ class Desk:
             desk_plat = self.agents_cfg.get("platforms", {}).get("quotex", {}) or {}
             if desk_plat.get("min_confidence") is not None:
                 min_conf = max(min_conf, float(desk_plat["min_confidence"]))
+        elif platform == "exness":
+            from shared.config_loader import load_exness
+
+            self.platform_cfg = load_exness()
+            assert_demo_only(self.shared, self.platform_cfg, "exness")
+            strategy = self.platform_cfg.get("strategy", {})
+            self.assets = list(
+                self.agents_cfg.get("platforms", {}).get("exness", {}).get("assets")
+                or self.platform_cfg.get("assets")
+                or ["BTCUSDm"]
+            )
+            try:
+                from shared.desk_controls import effective_assets, read_operator_controls
+
+                if (read_operator_controls().get("assets") or {}).get("exness"):
+                    self.assets = effective_assets("exness")
+            except Exception:  # noqa: BLE001
+                pass
+            exness_plat = self.agents_cfg.get("platforms", {}).get("exness", {}) or {}
+            desk_plat = {
+                **exness_plat,
+                "exits": self.platform_cfg.get("exits", {}),
+                "hold_minutes": int(exness_plat.get("hold_minutes", 30)),
+                # PaperComparison expects binance-style notional keys for non-binary desks.
+                "max_notional_usdt": float(exness_plat.get("max_lot") or 0.10),
+                "min_notional_usdt": float(exness_plat.get("max_lot") or 0.10),
+                "stake": float(exness_plat.get("max_lot") or 0.10),
+            }
+            if desk_plat.get("min_confidence") is not None:
+                min_conf = max(
+                    float(self.agents_cfg.get("min_confidence") or 0),
+                    float(desk_plat["min_confidence"]),
+                )
         else:
             self.platform_cfg = load_binance()
             assert_demo_only(self.shared, self.platform_cfg, "binance")
@@ -163,14 +196,26 @@ class Desk:
             if demo_daily_loss is not None:
                 base_risk["daily_loss_limit_usd"] = demo_daily_loss
             base_risk["min_payout_percent"] = self.price_move_demo["min_payout_percent"]
-            risk_cfg = {
-                **risk_cfg,
-                "asset_cooldown_seconds": 0,
-                "candle_edge_block_seconds": 0,
-                "max_concurrent_trades": 2 if platform == "quotex" else 1,
-                "careful": {"enabled": False},
-                "risk": base_risk,
-            }
+            # Exness follows the same careful desk as production floors (no spam fills).
+            # Quotex/Binance keep relaxed cooldowns for demo fill collection.
+            if platform == "exness":
+                risk_cfg = {
+                    **risk_cfg,
+                    "asset_cooldown_seconds": int(self.agents_cfg.get("asset_cooldown_seconds") or 240),
+                    "candle_edge_block_seconds": 0,
+                    "max_concurrent_trades": 1,
+                    "careful": dict(self.agents_cfg.get("careful") or {"enabled": True}),
+                    "risk": base_risk,
+                }
+            else:
+                risk_cfg = {
+                    **risk_cfg,
+                    "asset_cooldown_seconds": 0,
+                    "candle_edge_block_seconds": 0,
+                    "max_concurrent_trades": 2 if platform == "quotex" else 1,
+                    "careful": {"enabled": False},
+                    "risk": base_risk,
+                }
         self.risk = RiskWarden(risk_cfg, self.shared, dry_run=dry_run)
         if replay_csv:
             # Replay is not wall-clock synced — don't block on candle edges
@@ -566,7 +611,10 @@ class Desk:
 
     def _step_price_move(self, asset: str) -> dict[str, Any]:
         binary = self.platform == "quotex"
+        spot_long_only = self.platform == "binance"
         source = "ticker"
+        ticker: dict = {}
+        timestamp = None
         if binary:
             active = self.quotex_market.detect_active_asset() if self.quotex_market else None
             if active != asset.replace("/", "").upper():
@@ -580,6 +628,24 @@ class Desk:
                 source = "dom"
             if price is not None and self.quotex_market.detect_active_asset() != active:
                 return {"asset": asset, "status": "active_asset_unverified", "reason": "Chart changed while reading price"}
+        elif self.platform == "exness":
+            from exness.agent_io import read_live_quote
+
+            # EA tick preferred; Binance public proxy fallback keeps the agent desk alive
+            # when MT5 hasn't been recompiled / isn't writing ticks yet.
+            tick = read_live_quote(asset)
+            if not tick:
+                return {
+                    "asset": asset,
+                    "status": "waiting_price",
+                    "reason": "no_ea_tick_or_proxy",
+                }
+            price = float(tick.get("mid") or tick.get("last") or tick.get("bid") or tick.get("ask") or 0)
+            bid = float(tick.get("bid") or price)
+            ask = float(tick.get("ask") or price)
+            ticker = {"last": price, "bid": bid, "ask": ask}
+            source = str(tick.get("_source") or "mt5_ea")
+            timestamp = int(float(tick.get("ts") or time.time()) * 1000)
         else:
             ticker = self.binance_exchange.fetch_ticker(asset)
             price = float(ticker.get("last") or 0)
@@ -596,9 +662,18 @@ class Desk:
         self._last_prices[asset] = (now, price, source)
         move_bps = self.demo_agent.observe(asset, now, price, source) if self.demo_agent else None
         stamp = time.time()
-        bid = price if binary else float(ticker.get("bid") or price)
-        ask = price if binary else float(ticker.get("ask") or price)
-        has_book = binary or all(math.isfinite(value) and value > 0 for value in (bid, ask)) and bool(ticker.get("bid") and ticker.get("ask"))
+        if binary:
+            bid = ask = price
+        elif self.platform == "exness":
+            bid = float(ticker.get("bid") or price)
+            ask = float(ticker.get("ask") or price)
+        else:
+            bid = float(ticker.get("bid") or price)
+            ask = float(ticker.get("ask") or price)
+        has_book = binary or (
+            all(math.isfinite(value) and value > 0 for value in (bid, ask))
+            and bool(ticker.get("bid") and ticker.get("ask"))
+        )
         recorder = getattr(self, "candidates", None)
         if recorder:
             recorder.quote(asset=asset, ts=stamp, price=price, bid=bid, ask=ask,
@@ -623,14 +698,16 @@ class Desk:
         payout = self.quotex_market.read_payout_percent() if binary else None
         payout_ok = not binary or (payout is not None and math.isfinite(payout) and payout >= self.price_move_demo["min_payout_percent"])
         if self.demo_agent and payout_ok:
-            signed_move = (move_bps or 0) * (1 if side == Side.PUT else -1)
-            moving_entry = price != previous and side != Side.SELL
+            # Exness (and Quotex) treat SELL/PUT as entries; Binance SELL is a long exit.
+            sell_is_entry = not spot_long_only
+            signed_move = (move_bps or 0) * (1 if side in {Side.PUT, Side.SELL} else -1)
+            moving_entry = price != previous and (side != Side.SELL or sell_is_entry)
             if moving_entry and signed_move >= min_move:
                 self.demo_paper.enter("fixed", asset, side.value, stamp, ask, payout, f"{asset}/{stamp:.6f}")
             baseline = moving_entry and signed_move >= floor
             target = signal.reclaimable_bid
             room = target / ask - 1 if target and has_book else None
-            cost_ok = not binary and room is not None and room >= 1.5 * self.demo_agent.cost_rate
+            cost_ok = spot_long_only and room is not None and room >= 1.5 * self.demo_agent.cost_rate
             if has_book and (baseline or candidate):
                 entries = {}
                 if baseline:
@@ -652,7 +729,7 @@ class Desk:
                     round_trip_cost_bps=self.demo_agent.cost_rate * 10000, rules=entries)
         reversal_mode = self.demo_agent and self.demo_agent.entry_mode == "reversal"
         opens = self.ledger.list_open_trades(self.platform, exclude_dry_run=True)
-        spot_exit = not binary and rising and any(r["asset"] == asset for r in opens)
+        spot_exit = spot_long_only and rising and any(r["asset"] == asset for r in opens)
         if reversal_mode and not spot_exit:
             if not candidate:
                 return {"asset": asset, "status": "waiting_for_reversal", "price": price}
@@ -690,7 +767,7 @@ class Desk:
             )
         held = next((row for row in opens if row["asset"] == asset
                      and (not binary or row["direction"] == side.value)), None)
-        if side == Side.SELL:
+        if side == Side.SELL and spot_long_only:
             approved, reason = (True, "price_rise") if held else (False, "no_spot_position")
             if held and self.demo_agent:
                 entry = float(json.loads(held.get("meta_json") or "{}").get("entry_price") or 0)
@@ -716,7 +793,9 @@ class Desk:
         decision_id = None
         opportunity_key = None
         review_at = None
-        if decision.approved and side != Side.SELL and self.demo_agent:
+        # Binance SELL = exit long; Exness/Quotex SELL/PUT = new entry (agent review applies).
+        entry_side = side != Side.SELL or not spot_long_only
+        if decision.approved and entry_side and self.demo_agent:
             if setup and setup.side != side.value:
                 setup = None
             if setup:
@@ -753,9 +832,9 @@ class Desk:
                     decision.approved = False
                     decision.reason = "review_expired_or_trading_paused"
                     self.ledger.finish_demo_review(decision_id, decision)
-        eligible = decision.approved and side != Side.SELL
+        eligible = decision.approved and entry_side
         cost_blocked = gated = maker_eligible = False
-        if recorder and eligible and not binary:
+        if recorder and eligible and spot_long_only:
             from agents.meta.costs import cost_block_reason
             cost_cfg = recorder.cfg.get("binance_cost", {})
             cost_reason = cost_block_reason(cost_cfg, expected_move, cost_bps,
@@ -800,7 +879,7 @@ class Desk:
         if not decision.approved:
             finish_candidate()
             return result
-        if side == Side.SELL:
+        if side == Side.SELL and spot_long_only:
             self.watcher.request_price_exit(held)
             result["status"] = "exit_requested"
             return result
@@ -1644,14 +1723,18 @@ def preflight_quotex_cdp(cfg: dict) -> None:
         with urllib.request.urlopen(endpoint + "/json/version", timeout=3) as resp:
             ok = getattr(resp, "status", 200) == 200
     except Exception as exc:  # noqa: BLE001
+        from shared.os_compat import chrome_launcher_hint
+
         raise RuntimeError(
             f"Quotex CDP is down at {endpoint}. "
-            "Start Chrome with scripts/start_quotex_chrome.sh, sign in to the demo account, then re-run."
+            f"Start Chrome with {chrome_launcher_hint()}, sign in to the demo account, then re-run."
         ) from exc
     if not ok:
+        from shared.os_compat import chrome_launcher_hint
+
         raise RuntimeError(
             f"Quotex CDP is down at {endpoint}. "
-            "Start Chrome with scripts/start_quotex_chrome.sh, sign in to the demo account, then re-run."
+            f"Start Chrome with {chrome_launcher_hint()}, sign in to the demo account, then re-run."
         )
 
 
@@ -1682,7 +1765,7 @@ def validate_llm_environment(cfg: dict, platform: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Sentinel Desk multi-agent orchestrator")
-    parser.add_argument("--platform", choices=["quotex", "binance"], required=True)
+    parser.add_argument("--platform", choices=["quotex", "binance", "exness"], required=True)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--dry-run", action="store_true", help="Analyse only. Do not place demo orders")
     modes.add_argument(

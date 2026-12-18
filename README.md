@@ -74,7 +74,7 @@ flowchart TB
 
 ### Accuracy gates (defaults)
 
-- Quotex `min_confidence` floor ~**0.60**; asset cooldown **240s**; payout **≥ 80%** hard at place time
+- Quotex `min_confidence` floor **0.80**; asset cooldown **240s**; payout **≥ 85%** hard at place time
 - Binance Spot stays **long-only**; confidence floor aligned in `config/agents.yaml` + `config/weights.yaml`
 - Acceptance metric: settled win/loss only — see [docs/ACCURACY_PROTOCOL.md](docs/ACCURACY_PROTOCOL.md)
 
@@ -95,6 +95,8 @@ Exness runs as an MT5 Expert Advisor (same RSI+EMA idea, own risk filters). Deta
 
 ## One-time setup
 
+**macOS / Linux**
+
 ```bash
 cd tradingbot
 python3 -m venv .venv
@@ -103,14 +105,27 @@ pip install -r requirements.txt
 playwright install chromium
 ```
 
+**Windows (Contabo VPS)** — same repo; use PowerShell:
+
+```powershell
+cd C:\tradingbot
+py -3.11 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+playwright install chromium
+```
+
 Put secrets in local `.env` (never commit). Still needed later: `EXNESS_MT5_SERVER=...`.
+
+Full Contabo + dual OS notes: [docs/VPS.md](docs/VPS.md).
 
 ## How to run
 
 Open two terminals from the project folder. Always activate the venv first:
 
 ```bash
-source .venv/bin/activate
+source .venv/bin/activate          # macOS / Linux
+# .\.venv\Scripts\Activate.ps1    # Windows
 ```
 
 ### Terminal 1 — Dashboard
@@ -154,8 +169,12 @@ python -m agents.orchestrator --platform quotex \
 **Quotex demo orders** (CDP attach — preferred when Cloudflare/captcha blocks a fresh Playwright login). Startup fails immediately if Chrome is not listening on port 9222. If the open page is a live account, the desk opens the demo trade page once and still refuses to click while the UI says live:
 
 ```bash
-# Terminal A — dedicated Chrome with remote debugging
+# Terminal A — dedicated Chrome with remote debugging (Mac/Linux)
 bash scripts/start_quotex_chrome.sh
+# Windows Contabo (PowerShell):
+#   .\scripts\start_quotex_chrome.ps1
+# Or on any OS:
+#   python scripts/start_quotex_chrome.py
 # Sign in to Quotex DEMO in that window, open /en/demo-trade
 
 # Terminal B — desk attaches to CDP :9222

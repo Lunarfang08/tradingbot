@@ -45,10 +45,12 @@ class QuotexSession:
             try:
                 self.browser = self._pw.chromium.connect_over_cdp(endpoint, no_defaults=True)
             except Exception as exc:  # noqa: BLE001
+                from shared.os_compat import chrome_launcher_hint
+
                 raise RuntimeError(
                     f"Cannot connect to Chrome at {endpoint}. "
                     "Start Chrome with remote debugging first "
-                    "(scripts/start_quotex_chrome.sh), sign in to Quotex demo, then re-run."
+                    f"({chrome_launcher_hint()}), sign in to Quotex demo, then re-run."
                 ) from exc
             self._cdp = True
             self._persistent = True
@@ -76,8 +78,10 @@ class QuotexSession:
             use_chrome = bool(self.session_cfg.get("use_system_chrome", False))
             user_data = str(self.session_cfg.get("chrome_user_data_dir") or "").strip()
             if use_chrome and user_data:
+                from shared.os_compat import resolve_data_path
+
                 profile_dir = str(self.session_cfg.get("chrome_profile_directory") or "Default")
-                data_path = Path(user_data).expanduser()
+                data_path = resolve_data_path(user_data)
                 if not data_path.exists():
                     raise RuntimeError(f"Chrome user data dir not found: {data_path}")
                 logger.info(

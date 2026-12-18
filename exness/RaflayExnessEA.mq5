@@ -3,7 +3,7 @@
 //| Exness / MT5 EA — price_move demo (Quotex/Binance) + RSI signal  |
 //+------------------------------------------------------------------+
 #property copyright "RAFLAY / DELOVINA"
-#property version   "1.15"
+#property version   "1.18"
 #property strict
 
 #include "Indicators.mqh"
@@ -13,31 +13,34 @@
 
 input long   MagicNumber           = 26042201;
 input string SymbolList            = "EURUSD,GBPUSD,USDJPY";
-// price_move mirrors agents.yaml price_move_demo (NO force/timer entries)
-input string EntryMode             = "price_move";
-input int    LookbackSeconds       = 20;
-input double MinMoveBps            = 0.15;   // Quotex OTC-like for Sunday demo volume
-input int    EntryCooldownSeconds  = 3;
-input ENUM_TIMEFRAMES TradeTF      = PERIOD_M1;  // ATR TF only — entries are tick/price_move
-input int    RiskPercentX100       = 100;   // 1.00%  (value / 100)
-input double SL_ATR_Mult           = 1.0;
-input double TP_RR                 = 1.0;   // faster turnover for demo fills
+// agent = Python Sentinel desk approves every entry (same architecture as Quotex/Binance).
+// price_move = legacy autonomous EA (NOT for client handoff — can spam).
+input string EntryMode             = "agent";
+input int    LookbackSeconds       = 60;
+input double MinMoveBps            = 8.0;    // aligned with agents.yaml exness floor
+input int    EntryCooldownSeconds  = 300;   // no revenge spam
+input ENUM_TIMEFRAMES TradeTF      = PERIOD_M15;  // ATR / structure TF aligned with strategy doc
+input int    RiskPercentX100       = 25;    // 0.25% of equity per trade
+input double MaxLot                = 0.10;  // hard cap — never allow wild BTC lots again
+input double SL_ATR_Mult           = 1.5;
+input double TP_RR                 = 2.0;   // 1:2 reward:risk
 input bool   TrailingEnabled       = false;
 input double TrailingATR_Mult      = 1.0;
 input int    TrailingTimerSeconds  = 15;    // heartbeat / trail only — never places entries
-input int    MaxSpreadPoints       = 500;   // weekend/crypto spreads must not block demo
-input bool   NewsFilterEnabled     = false;
+input int    MaxSpreadPoints       = 25;    // skip wide-spread fills on majors
+input bool   NewsFilterEnabled     = true;
 input int    NewsPauseMinutes      = 30;
 input string NewsCalendarFile      = "news_calendar.csv";
 input string NewsCurrencies        = "USD,EUR,GBP";
-input bool   SessionFilterEnabled  = false;
+input bool   SessionFilterEnabled  = true;
 input int    SessionStartHour      = 7;
 input int    SessionEndHour        = 21;
-input int    MaxOpenTrades         = 3;
+input int    MaxOpenTrades         = 1;
 input double MinProfitProbabilityPercent = 0.0;  // same as Quotex/Binance demo (0 = do not block)
-input double DailyLossPercent      = 5.0;
-input double MaxDrawdownPercent    = 15.0;
-input int    MaxConsecutiveLosses  = 5;
+input double DailyLossPercent      = 3.0;
+input double MaxDrawdownPercent    = 10.0;
+input int    MaxConsecutiveLosses  = 2;
+input int    PauseSecondsAfterLoss = 180;   // careful mode parity
 input bool   CloseOnOpposite       = true;
 // STRATEGY.md: hedging / grid / martingale stay OFF — Init refuses if enabled
 input bool   HedgingEnabled        = false;
@@ -49,7 +52,7 @@ input string TelegramChatId        = "";
 input int    RSI_Period            = 14;
 input int    EMA_Fast              = 9;
 input int    EMA_Slow              = 21;
-input bool   BollingerFilter       = false;
+input bool   BollingerFilter       = true;
 input int    BB_Period             = 20;
 input double BB_Std                = 2.0;
 
@@ -57,15 +60,149 @@ datetime g_last_bar_time = 0;
 datetime g_last_status_write = 0;
 datetime g_last_entry_time = 0;
 datetime g_last_move_eval = 0;
+datetime g_desk_loaded = 0;
+datetime g_pause_until = 0;
+string   g_last_agent_cmd_id = "";
+
+// Dashboard desk filters (synced by Python bridge → MQL5/Files/raflay_desk_controls.ini)
+double g_desk_min_move = 0.0;
+double g_desk_min_conf = 0.0;
+bool   g_desk_trading_enabled = true;
+bool   g_desk_have_file = false;
+bool   g_desk_force_agent = true;  // dashboard always publishes entry_mode=agent
+string g_desk_assets = "";
+string g_desk_entry_mode = "agent";
 
 #define PM_MAX_SAMPLES 320
 datetime g_pm_ts[];
 double   g_pm_px[];
 int      g_pm_count = 0;
 
+string Exness_IniValue(const string raw, const string key)
+{
+   string needle = key + "=";
+   int start = 0;
+   int len = StringLen(raw);
+   while(start <= len)
+   {
+      int nl = StringFind(raw, "\n", start);
+      if(nl < 0) nl = len;
+      string line = StringSubstr(raw, start, nl - start);
+      StringTrimLeft(line);
+      StringTrimRight(line);
+      if(StringFind(line, "\r") >= 0)
+         StringReplace(line, "\r", "");
+      if(StringFind(line, needle) == 0)
+         return StringSubstr(line, StringLen(needle));
+      if(nl >= len) break;
+      start = nl + 1;
+   }
+   return "";
+}
+
+void Exness_LoadDeskControls()
+{
+   if(TimeCurrent() - g_desk_loaded < 3 && g_desk_loaded > 0)
+      return;
+   g_desk_loaded = TimeCurrent();
+   string fname = "raflay_desk_controls.ini";
+   int h = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI);
+   if(h == INVALID_HANDLE)
+      h = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON);
+   if(h == INVALID_HANDLE)
+   {
+      g_desk_have_file = false;
+      return;
+   }
+   string raw = "";
+   while(!FileIsEnding(h))
+   {
+      string chunk = FileReadString(h);
+      if(StringLen(chunk) > 0)
+         raw += chunk + "\n";
+   }
+   FileClose(h);
+   if(StringLen(raw) < 8)
+   {
+      g_desk_have_file = false;
+      return;
+   }
+   g_desk_have_file = true;
+   string v_move = Exness_IniValue(raw, "min_move_bps");
+   string v_conf = Exness_IniValue(raw, "min_confidence");
+   string v_trade = Exness_IniValue(raw, "trading_enabled");
+   string v_assets = Exness_IniValue(raw, "assets");
+   string v_mode = Exness_IniValue(raw, "entry_mode");
+   if(StringLen(v_move) > 0)
+      g_desk_min_move = StringToDouble(v_move);
+   if(StringLen(v_conf) > 0)
+      g_desk_min_conf = StringToDouble(v_conf);
+   if(StringLen(v_trade) > 0)
+      g_desk_trading_enabled = (StringToInteger(v_trade) != 0);
+   g_desk_assets = v_assets;
+   if(StringLen(v_mode) > 0)
+   {
+      StringToLower(v_mode);
+      g_desk_entry_mode = v_mode;
+      g_desk_force_agent = (v_mode != "price_move" && v_mode != "pricemove" && v_mode != "move");
+   }
+}
+
+double Exness_EffectiveMinMoveBps()
+{
+   double base = MinMoveBps;
+   if(g_desk_have_file && g_desk_min_move > 0)
+      base = MathMax(base, g_desk_min_move);
+   double conf = (g_desk_have_file && g_desk_min_conf > 0) ? g_desk_min_conf : 0.80;
+   // Same pickiness idea as Quotex/Binance: higher confidence → require a larger move
+   double scale = MathMax(1.0, conf / 0.50);
+   return MathMax(0.05, base * scale);
+}
+
+double Exness_LotConfidenceMult()
+{
+   double conf = (g_desk_have_file && g_desk_min_conf > 0) ? g_desk_min_conf : 0.80;
+   // At 0.80 → 0.45x size; at 0.50 → 0.75x; floor 0.25
+   return MathMax(0.25, 1.25 - conf);
+}
+
+bool Exness_SymbolAllowed()
+{
+   if(!g_desk_have_file || StringLen(g_desk_assets) == 0)
+      return true;
+   string needle = "," + _Symbol + ",";
+   string hay = "," + g_desk_assets + ",";
+   StringReplace(hay, " ", "");
+   StringReplace(needle, " ", "");
+   if(StringFind(hay, needle) >= 0)
+      return true;
+   // Allow bare symbol match against "m" suffix variants (EURUSD ↔ EURUSDm)
+   string bare = _Symbol;
+   if(StringLen(bare) > 1 && StringGetCharacter(bare, StringLen(bare) - 1) == 'm')
+      bare = StringSubstr(bare, 0, StringLen(bare) - 1);
+   string needle2 = "," + bare + ",";
+   string needle3 = "," + bare + "m,";
+   return (StringFind(hay, needle2) >= 0 || StringFind(hay, needle3) >= 0);
+}
+
+bool Exness_DeskAllowsTrading()
+{
+   Exness_LoadDeskControls();
+   if(g_desk_have_file && !g_desk_trading_enabled)
+      return false;
+   if(!Exness_SymbolAllowed())
+      return false;
+   return true;
+}
+
+bool Exness_IsPriceMoveMode();
+bool Exness_IsAgentMode();
+
 void Exness_WriteStatusHeartbeat(const string state, const string last_signal)
 {
    // Python bridge copies MQL5/Files/raflay_exness_status.json → logs/runtime/exness.json
+   // Effective mode (desk can force agent even when chart input still says price_move).
+   string mode = Exness_IsAgentMode() ? "agent" : (Exness_IsPriceMoveMode() ? "price_move" : EntryMode);
    int h = FileOpen("raflay_exness_status.json", FILE_WRITE|FILE_TXT|FILE_ANSI);
    if(h == INVALID_HANDLE)
       return;
@@ -87,7 +224,7 @@ void Exness_WriteStatusHeartbeat(const string state, const string last_signal)
       _Symbol,
       MagicNumber,
       TerminalInfoInteger(TERMINAL_CONNECTED) ? "true" : "false",
-      EntryMode,
+      mode,
       _Symbol,
       last_signal,
       (StringCompare(demo, "true") == 0 && StringCompare(emergency, "false") == 0 && !spread_blocked) ? "true" : "false",
@@ -95,13 +232,122 @@ void Exness_WriteStatusHeartbeat(const string state, const string last_signal)
    );
    FileWriteString(h, json);
    FileClose(h);
+   h = FileOpen("raflay_exness_status.json", FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON);
+   if(h != INVALID_HANDLE)
+   {
+      FileWriteString(h, json);
+      FileClose(h);
+   }
 }
+
+bool Exness_TryEntry(const int signal, const string reason); // forward decl (agent consume calls it)
 
 bool Exness_IsPriceMoveMode()
 {
+   // Dashboard desk file wins: entry_mode=agent disables autonomous scalping.
+   if(g_desk_have_file && g_desk_force_agent)
+      return false;
    string m = EntryMode;
    StringToLower(m);
    return (m == "price_move" || m == "pricemove" || m == "move");
+}
+
+bool Exness_IsAgentMode()
+{
+   if(g_desk_have_file && g_desk_force_agent)
+      return true;
+   // Default / safe path — anything that is not explicit price_move uses agent gating.
+   return !Exness_IsPriceMoveMode();
+}
+
+void Exness_WriteTickFile()
+{
+   MqlTick tick;
+   if(!SymbolInfoTick(_Symbol, tick) || tick.bid <= 0)
+      return;
+   double mid = (tick.bid + tick.ask) * 0.5;
+   // Wall-clock-ish stamp (broker time) — Python also trusts file mtime.
+   double ts = (double)TimeGMT();
+   string js = StringFormat(
+      "{\"symbol\":\"%s\",\"bid\":%.8f,\"ask\":%.8f,\"mid\":%.8f,\"ts\":%.0f}",
+      _Symbol, tick.bid, tick.ask, mid, ts);
+   int h = FileOpen("raflay_exness_tick.json", FILE_WRITE|FILE_TXT|FILE_ANSI);
+   if(h != INVALID_HANDLE)
+   {
+      FileWriteString(h, js);
+      FileClose(h);
+   }
+   h = FileOpen("raflay_exness_tick.json", FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON);
+   if(h != INVALID_HANDLE)
+   {
+      FileWriteString(h, js);
+      FileClose(h);
+   }
+}
+
+void Exness_WriteAgentAck(const string cmd_id, const string result)
+{
+   int h = FileOpen("raflay_agent_ack.ini", FILE_WRITE|FILE_TXT|FILE_ANSI);
+   if(h == INVALID_HANDLE)
+      return;
+   FileWriteString(h, "id=" + cmd_id + "\n");
+   FileWriteString(h, "result=" + result + "\n");
+   FileWriteString(h, "symbol=" + _Symbol + "\n");
+   FileWriteString(h, "ts=" + IntegerToString((int)TimeCurrent()) + "\n");
+   FileClose(h);
+}
+
+bool Exness_ConsumeAgentCommand()
+{
+   string fname = "raflay_agent_command.ini";
+   int h = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI);
+   if(h == INVALID_HANDLE)
+      h = FileOpen(fname, FILE_READ|FILE_TXT|FILE_ANSI|FILE_COMMON);
+   if(h == INVALID_HANDLE)
+      return false;
+   string raw = "";
+   while(!FileIsEnding(h))
+   {
+      string chunk = FileReadString(h);
+      if(StringLen(chunk) > 0)
+         raw += chunk + "\n";
+   }
+   FileClose(h);
+   if(StringLen(raw) < 8)
+      return false;
+
+   string cmd_id = Exness_IniValue(raw, "id");
+   string action = Exness_IniValue(raw, "action");
+   string symbol = Exness_IniValue(raw, "symbol");
+   StringToUpper(action);
+   if(StringLen(cmd_id) > 0 && cmd_id == g_last_agent_cmd_id)
+      return false;
+   if(StringLen(symbol) > 0)
+   {
+      string want = symbol;
+      string have = _Symbol;
+      StringToUpper(want);
+      StringToUpper(have);
+      if(want != have && want + "M" != have && want != have + "M")
+         return false; // leave file for the matching chart EA
+   }
+   int signal = 0;
+   if(action == "BUY" || action == "CALL")
+      signal = 1;
+   else if(action == "SELL" || action == "PUT")
+      signal = -1;
+   else
+   {
+      FileDelete(fname);
+      Exness_WriteAgentAck(cmd_id, "ignored_action");
+      return false;
+   }
+
+   bool ok = Exness_TryEntry(signal, "agent:" + cmd_id);
+   g_last_agent_cmd_id = cmd_id;
+   FileDelete(fname);
+   Exness_WriteAgentAck(cmd_id, ok ? "filled" : "rejected");
+   return ok;
 }
 
 double Exness_MidPrice()
@@ -170,7 +416,7 @@ int Exness_PriceMoveSignal(const double move_bps)
 {
    if(move_bps == EMPTY_VALUE)
       return 0;
-   double thr = MathMax(0.05, MinMoveBps);
+   double thr = Exness_EffectiveMinMoveBps();
    if(move_bps <= -thr)
       return 1;
    if(move_bps >= thr)
@@ -182,6 +428,11 @@ bool Exness_TryEntry(const int signal, const string reason)
 {
    if(signal == 0)
       return false;
+   if(TimeCurrent() < g_pause_until)
+   {
+      Print("Exness careful pause until ", g_pause_until);
+      return false;
+   }
    if(EntryCooldownSeconds > 0 && TimeCurrent() - g_last_entry_time < EntryCooldownSeconds)
       return false;
    if(CloseOnOpposite)
@@ -210,10 +461,18 @@ bool Exness_TryEntry(const int signal, const string reason)
    double sl_dist = MathMax(MathMax(atr_sl, 30 * point), stop_level + tick.ask - tick.bid + point);
    double tp_dist = sl_dist * TP_RR;
    // RiskPercentX100 = 100 means 1.00% of equity; Risk_LotFromPercent takes a fraction (0.01)
-   double lot = Risk_LotFromPercent(RiskPercentX100 / 10000.0, sl_dist);
+   // Dashboard confidence also shrinks size (careful mode parity with Quotex/Binance).
+   double lot = Risk_LotFromPercent(RiskPercentX100 / 10000.0, sl_dist) * Exness_LotConfidenceMult();
+   double vmax = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double vmin = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double vstep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   if(MaxLot > 0) lot = MathMin(lot, MaxLot);  // hard safety cap
+   if(vmax > 0) lot = MathMin(lot, vmax);
+   if(vstep > 0) lot = MathFloor(lot / vstep) * vstep;
+   if(lot < vmin) lot = vmin;
    if(lot <= 0)
    {
-      lot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+      lot = vmin;
       Print("Exness lot fallback to min volume=", lot, " atr=", atr);
    }
    if(lot <= 0)
@@ -272,8 +531,13 @@ int OnInit()
    ArrayResize(g_pm_ts, 0);
    ArrayResize(g_pm_px, 0);
    g_pm_count = 0;
-   Print("RaflayExnessEA 1.15 demo init ", _Symbol, " mode=", EntryMode,
-         " MinMoveBps=", MinMoveBps, " lookback=", LookbackSeconds,
+   Exness_LoadDeskControls();
+   Print("RaflayExnessEA 1.18 demo init ", _Symbol, " mode=", EntryMode,
+         " MinMoveBps=", MinMoveBps,
+         " effective_need>=", Exness_EffectiveMinMoveBps(),
+         " desk_move=", g_desk_min_move, " desk_conf=", g_desk_min_conf,
+         " desk_assets=", g_desk_assets,
+         " lookback=", LookbackSeconds,
          " cooldown=", EntryCooldownSeconds, " Magic=", MagicNumber,
          " connected=", TerminalInfoInteger(TERMINAL_CONNECTED),
          " trade_allowed=", Risk_DemoTradingAllowed());
@@ -295,6 +559,10 @@ void OnDeinit(const int reason)
 
 void OnTick()
 {
+   // Always publish ticks so the Python agent desk can decide (Quotex/Binance parity).
+   Exness_LoadDeskControls();
+   Exness_WriteTickFile();
+
    if(Risk_EmergencyStopActive())
    {
       Risk_CloseAllMagic(MagicNumber);
@@ -318,6 +586,19 @@ void OnTick()
       }
       return;
    }
+   if(!Exness_DeskAllowsTrading())
+   {
+      if(TimeCurrent() - g_last_status_write >= 15)
+      {
+         if(g_desk_have_file && !g_desk_trading_enabled)
+            Print("Exness blocked: dashboard trading_enabled=0");
+         else
+            Print("Exness blocked: symbol ", _Symbol, " not in dashboard assets=", g_desk_assets);
+         Exness_WriteStatusHeartbeat("blocked_desk_filters", "FLAT");
+         g_last_status_write = TimeCurrent();
+      }
+      return;
+   }
    if(SessionFilterEnabled && !Filters_InSession(SessionStartHour, SessionEndHour))
       return;
    if(Filters_SpreadTooWide(_Symbol, MaxSpreadPoints))
@@ -335,11 +616,23 @@ void OnTick()
    if(NewsFilterEnabled && Filters_NewsPause(NewsPauseMinutes, NewsCalendarFile, NewsCurrencies))
       return;
 
+   // ---- Agent mode (default): EA only executes Python-approved commands ----
+   if(Exness_IsAgentMode())
+   {
+      Exness_ConsumeAgentCommand();
+      if(TimeCurrent() - g_last_status_write >= 15)
+      {
+         Exness_WriteStatusHeartbeat("agent_waiting", "FLAT");
+         g_last_status_write = TimeCurrent();
+      }
+      return;
+   }
+
+   // ---- Legacy autonomous price_move (explicit EntryMode=price_move only) ----
    if(Exness_IsPriceMoveMode())
    {
       double mid = Exness_MidPrice();
       Exness_PriceMoveObserve(mid);
-      // Same cadence as Quotex/Binance poll — evaluate on price ticks, not a trade timer
       if(TimeCurrent() == g_last_move_eval)
          return;
       g_last_move_eval = TimeCurrent();
@@ -359,7 +652,8 @@ void OnTick()
       {
          if(TimeCurrent() - g_last_status_write >= 20)
          {
-            Print("Exness waiting move=", DoubleToString(move, 3), "bps need>=", MinMoveBps);
+            Print("Exness waiting move=", DoubleToString(move, 3), "bps need>=",
+                  DoubleToString(Exness_EffectiveMinMoveBps(), 3));
             Exness_WriteStatusHeartbeat("waiting_price_move", "FLAT");
             g_last_status_write = TimeCurrent();
          }
@@ -374,22 +668,17 @@ void OnTick()
       }
       return;
    }
-
-   // Classic closed-bar RSI/EMA path (STRATEGY.md)
-   datetime bar_time = iTime(_Symbol, TradeTF, 0);
-   if(bar_time == g_last_bar_time)
-      return;
-   g_last_bar_time = bar_time;
-
-   int signal = Indicators_Signal(TradeTF, RSI_Period, EMA_Fast, EMA_Slow, BollingerFilter, BB_Period, BB_Std);
-   if(signal == 0)
-      return;
-   Exness_TryEntry(signal, "signal_bar");
 }
 
 void OnTimer()
 {
+   Exness_LoadDeskControls();
+   double consec_before = GlobalVariableGet("RaflayConsecLoss");
    Risk_UpdateConsecLosses(MagicNumber);
+   double consec_after = GlobalVariableGet("RaflayConsecLoss");
+   if(PauseSecondsAfterLoss > 0 && consec_after > consec_before)
+      g_pause_until = TimeCurrent() + PauseSecondsAfterLoss;
+   Exness_WriteTickFile();
    if(Risk_EmergencyStopActive())
    {
       Risk_CloseAllMagic(MagicNumber);
@@ -399,8 +688,9 @@ void OnTimer()
    if(TrailingEnabled && Risk_DemoTradingAllowed())
       Risk_TrailOpen(MagicNumber, TrailingATR_Mult);
    bool spread_blocked = Filters_SpreadTooWide(_Symbol, MaxSpreadPoints);
+   string mode = Exness_IsAgentMode() ? "agent" : (Exness_IsPriceMoveMode() ? "price_move" : "idle");
    Exness_WriteStatusHeartbeat(spread_blocked ? "blocked_spread" : "running",
-                               spread_blocked ? "FLAT" : (Exness_IsPriceMoveMode() ? "price_move" : "scan"));
+                               spread_blocked ? "FLAT" : mode);
 }
 
 void Exness_AppendDealCsv(ulong deal)

@@ -92,7 +92,7 @@ def test_quotex_clicks_both_directions_at_one_dollar(demo, asset):
     assert asset in desk.assets
     market = MagicMock()
     market.detect_active_asset.return_value = asset
-    market.read_payout_percent.return_value = 74
+    market.read_payout_percent.return_value = 85
     feed = MagicMock()
     page = SimpleNamespace(url="https://quotex.com/en/demo-trade", evaluate=lambda *_: "DEMO ACCOUNT")
     broker = QuotexExecutor(page, desk.platform_cfg, market_data=market, feed=feed)
@@ -111,11 +111,12 @@ def test_quotex_clicks_both_directions_at_one_dollar(demo, asset):
         return desk.step_asset(asset)
 
     assert tick(0, 1.1000)["status"] == "price_warmup (300s left)"
-    assert tick(299, 1.0999)["status"] == "price_warmup (1s left)"
+    assert tick(299, 1.1000)["status"] == "price_warmup (1s left)"
     broker._click_deal_button.assert_not_called()
-    assert tick(300, 1.0997)["executed"]
-    assert tick(301, 1.0999)["executed"]
-    assert tick(302, 1.1000)["reason"] == "already_open"
+    # ~4.5 bps down clears the safe Quotex min_move (3 bps); OTC still clears 0.15
+    assert tick(300, 1.0995)["executed"]
+    assert tick(301, 1.1002)["executed"]
+    assert tick(302, 1.1003)["reason"] == "already_open"
     assert [c.args[0] for c in broker._click_deal_button.call_args_list] == ["CALL", "PUT"]
     assert broker.set_stake.call_args_list == [call(1.0), call(1.0)]
     assert {row["direction"] for row in ledger.list_open_trades("quotex")} == {"CALL", "PUT"}
@@ -167,7 +168,7 @@ def test_promoted_reversal_uses_completed_bar_at_normal_entrypoint(demo, monkeyp
     desk.quotex_feed = MagicMock()
     desk.quotex_market = MagicMock()
     desk.quotex_market.detect_active_asset.return_value = asset
-    desk.quotex_market.read_payout_percent.return_value = 80
+    desk.quotex_market.read_payout_percent.return_value = 85
     desk.binance_exchange = MagicMock()
     def tick(at, change):
         clock.now = at
@@ -195,7 +196,7 @@ def test_quotex_otc_demo_trades_small_qualifying_moves(demo):
     asset = "GBPUSD_OTC"
     desk.quotex_market = MagicMock()
     desk.quotex_market.detect_active_asset.return_value = asset
-    desk.quotex_market.read_payout_percent.return_value = 80
+    desk.quotex_market.read_payout_percent.return_value = 85
     desk.quotex_feed = MagicMock()
     desk._submit_entry = MagicMock(side_effect=lambda a, d, t, result: {**result, "executed": True})
     desk.demo_agent.review_available = MagicMock(return_value=True)
@@ -214,7 +215,7 @@ def test_quotex_otc_demo_trades_small_qualifying_moves(demo):
     assert entry["executed"] and entry["side"] == "CALL"
     assert entry["agent"]["threshold_bps"] == 0.15
     assert entry["agent"]["entry_review"] == "model advised skip"
-    assert desk.demo_agent.min_move_bps("GBPUSD") == 1
+    assert desk.demo_agent.min_move_bps("GBPUSD") == 3
     desk._submit_entry.assert_called_once()
     with ledger._connect() as db:
         assert db.execute("SELECT count(*) FROM demo_paper WHERE arm='fixed'").fetchone()[0] == 1

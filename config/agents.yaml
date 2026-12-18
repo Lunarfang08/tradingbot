@@ -1,29 +1,29 @@
-# Sentinel Desk agent configuration (requirements-aligned defaults)
-min_confidence: 0.45
+# Sentinel Desk — client handoff defaults: picky / capital-preserving (few high-quality trades)
+min_confidence: 0.80
 poll_seconds: 5  # faster polling = fresher entry after candle close (was 15)
 replay_poll_seconds: 3
 replay_step_bars: 2
 max_concurrent_trades: 1
-asset_cooldown_seconds: 120  # (was 240)
+asset_cooldown_seconds: 240  # one setup at a time; no revenge spam
 candle_edge_block_seconds: 5
 
 # Default demo agent on Binance and Quotex.
 price_move_demo:
   warmup_seconds: 300
   poll_seconds: 2
-  min_payout_percent: 65
+  min_payout_percent: 85  # prefer ≥85% payout (break-even WR ~54%)
   quotex_otc_assets: [GBPUSD_OTC, EURUSD_OTC]
   agent:
     # Promote each desk to reversal only after its forward paper comparison.
-    entry_mode: {quotex: price_move, binance: price_move}
-    # 0 = do not block on rolling win-rate (0.75 + Wilson + net-PnL>0 was locking
-    # all Binance/Quotex demo entries while historical net was slightly negative).
+    entry_mode: {quotex: price_move, binance: price_move, exness: price_move}
+    # 0 = do not block cold-start desks (no history yet). Raise after ≥30 settled trades.
     min_profit_probability: 0
-    target_entries: 7  # reporting only
+    target_entries: 3  # reporting only — prefer quality over volume
     daily_loss_limit_usd: 5
     lookback_seconds: 60
-    min_move_bps: {binance: 4, quotex: 1}
-    # OTC demo quotes can move only a few ticks over the one-minute window.
+    # Stronger excursion required before mean-reversion entry (safer, fewer fills).
+    min_move_bps: {binance: 8, quotex: 3, exness: 8}
+    # OTC ticks are tiny; keep usable but not hair-trigger.
     min_move_bps_by_asset: {GBPUSD_OTC: 0.15, EURUSD_OTC: 0.15}
     advisory_review_assets: [GBPUSD_OTC, EURUSD_OTC]
     review_limit: 14
@@ -37,8 +37,8 @@ regime:
   chaos_atr_percentile: 90
   trend_adx_min: 25
   range_adx_max: 20
-  # false while collecting Binance demo fills + agent learning (re-enable later)
-  block_chaos: false
+  # Skip chaotic ATR spikes — capital preservation over fill count
+  block_chaos: true
 
 meta_labeling:
   enabled: true  # Local demo session collects decision-time snapshots and hypothetical outcomes.
@@ -66,7 +66,7 @@ meta_gate:
   model_path:
     quotex: reports/meta_quotex.json
     binance: reports/meta_binance.json
-  min_p_win: {quotex: 0.60, binance: 0.60}
+  min_p_win: {quotex: 0.65, binance: 0.65}
   calibration_trades: 30
   max_calibration_drift: 0.15
 
@@ -74,9 +74,9 @@ stacking_capture:
   enabled: false  # Timestamp demo settlements for offline voter stacking on the council route.
 
 session:
-  # UTC hours considered tradeable (London+NY overlap bias)
+  # UTC hours: London + NY (best liquidity / payouts for FX binaries and majors)
   allowed_hours_utc: [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
-  block_outside_session: false
+  block_outside_session: true
 
 voters:
   rsi_ema_bb:
@@ -91,7 +91,7 @@ voters:
   trend_predictor:
     weight: 0.50       # past+present multi-timeframe trend -> P(next 1m up); speaks only when |p-0.5| >= min_edge
     enabled: true
-    min_edge: 0.05     # ~top 10% most confident predictions (BTC/ETH walk-forward: 54.8-56.8% there)
+    min_edge: 0.08     # only the strongest predictions (safer than 0.05)
 
 llm:
   enabled: true  # OpenAI reviews eligible council setups
@@ -104,8 +104,8 @@ llm:
   model_openrouter: liquid/lfm-2.5-2.6b:free
   timeout_seconds: 20
   veto_enabled: true
-  # Only ask LLM when council already has a non-FLAT idea
-  min_confidence_to_ask: 0.45
+  # Only ask LLM when council already clears the safe floor
+  min_confidence_to_ask: 0.70
   require_review: true  # API errors/abstentions block new entries
   annotate_only_if_disabled: true
 
@@ -120,7 +120,7 @@ llm_predictor:
   model_groq: openai/gpt-oss-20b
   timeout_seconds: 20
   max_tokens: 200
-  min_confidence: 0.45
+  min_confidence: 0.80
   weight: 0.25             # advisory vote; LLM risk review still applies
 
 intel:                     # internet research through MCP tools; feeds the LLM Predictor (untrusted context only)
@@ -137,24 +137,24 @@ intel:                     # internet research through MCP tools; feeds the LLM 
   extra_calls: []          # e.g. [{server: name, tool: tool_name, args: {}}] - its text output is added to the brief
 
 risk:
-  min_payout_percent: 80
+  min_payout_percent: 85
   enforce_min_payout: true
   daily_loss_limit_usd: 5
   # Live/demo day cap; walking replay uses replay_daily_trade_limit (below)
-  daily_trade_limit: 30
+  daily_trade_limit: 10  # quality over quantity
   replay_daily_trade_limit: 500
-  consecutive_loss_stop: 3
+  consecutive_loss_stop: 2  # stop early after a bad streak
   martingale_enabled: false
 
 # After a mistake: pause, cut stake, demand higher confidence; ease back on wins
 careful:
   enabled: true
-  conf_boost_per_loss: 0.0  # fixed config during forward test (was 0.05)
+  conf_boost_per_loss: 0.05
   max_conf_boost: 0.25
-  stake_cut_per_loss: 0.0  # fixed $2 stake keeps accuracy stats clean (was 0.35)
+  stake_cut_per_loss: 0.35
   min_stake_mult: 0.25
   cooldown_mult_per_loss: 1.0
-  pause_seconds_after_loss: 0  # (was 60)
+  pause_seconds_after_loss: 120
   replay_pause_seconds_after_loss: 0
   wins_to_ease: 2
   ease_conf_step: 0.02
@@ -171,7 +171,7 @@ learner:
   online_recompute_on_loss: true
   online_loss_conf_step: 0.03
   online_win_conf_step: 0.01
-  online_min_conf_floor: 0.45
+  online_min_conf_floor: 0.70
   online_min_conf_ceiling: 0.92
   # Never learn from invalid / dry_run / pending
   settled_results_only: true
@@ -181,14 +181,23 @@ platforms:
     assets: [EURUSD, GBPUSD]
     expiry: 1m
     stake: 1.0
-    min_confidence: 0.45
+    min_confidence: 0.80
   binance:
     pairs: [ETH/USDT, BTC/USDT]
     timeframe: 15m
-    min_confidence: 0.45
+    min_confidence: 0.80
     # Fixed small $12 demo notional for execution testing.
     risk_percent: 0.1
     min_notional_usdt: 12
     max_notional_usdt: 12
     # Short maximum hold for bounded demo execution testing; TP/SL remain active.
     hold_minutes: 10
+  exness:
+    assets: [BTCUSDm, EURUSDm, GBPUSDm, USDJPYm]
+    timeframe: 1m
+    min_confidence: 0.80
+    risk_percent: 0.25
+    max_lot: 0.10
+    hold_minutes: 30
+    # EA is executor only — Python agent approves every entry.
+    entry_mode: agent
