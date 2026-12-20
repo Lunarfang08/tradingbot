@@ -345,6 +345,45 @@ def test_status_heartbeat_preserves_last_signal_and_writes_valid_json(tmp_path,m
     assert runtime_status.read_status('quotex')['last_signal']['confidence']==.9
 
 
+def test_status_write_retries_windows_file_lock(tmp_path, monkeypatch):
+    from shared import runtime_status
+
+    monkeypatch.setattr(runtime_status, "STATUS_DIR", tmp_path)
+    monkeypatch.setattr(runtime_status, "_REPLACE_DELAY_S", 0)
+    calls = {"n": 0}
+    real_replace = runtime_status.os.replace
+
+    def flaky_replace(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            err = PermissionError("locked")
+            err.winerror = 32
+            raise err
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(runtime_status.os, "replace", flaky_replace)
+    runtime_status.write_status("exness", state="running")
+    assert runtime_status.read_status("exness")["state"] == "running"
+    assert calls["n"] == 3
+
+
+def test_status_write_lock_does_not_raise(tmp_path, monkeypatch):
+    from shared import runtime_status
+
+    monkeypatch.setattr(runtime_status, "STATUS_DIR", tmp_path)
+    monkeypatch.setattr(runtime_status, "_REPLACE_DELAY_S", 0)
+    monkeypatch.setattr(runtime_status, "_REPLACE_ATTEMPTS", 2)
+
+    def always_locked(src, dst):
+        err = PermissionError("locked")
+        err.winerror = 32
+        raise err
+
+    monkeypatch.setattr(runtime_status.os, "replace", always_locked)
+    runtime_status.write_status("exness", state="running")
+    assert runtime_status.read_status("exness") is None
+
+
 def test_startup_requires_key_for_mandatory_review(monkeypatch):
     from agents.orchestrator import validate_llm_environment
     monkeypatch.setenv('LLM_PROVIDER','openai')
