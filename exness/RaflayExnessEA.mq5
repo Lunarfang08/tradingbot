@@ -39,7 +39,7 @@ input int    MaxOpenTrades         = 1;
 input double MinProfitProbabilityPercent = 0.0;  // same as Quotex/Binance demo (0 = do not block)
 input double DailyLossPercent      = 3.0;
 input double MaxDrawdownPercent    = 10.0;
-input int    MaxConsecutiveLosses  = 2;
+input int    MaxConsecutiveLosses  = 0;  // 0 = do not stop after a losing streak
 input int    PauseSecondsAfterLoss = 180;   // careful mode parity
 input bool   CloseOnOpposite       = true;
 // STRATEGY.md: hedging / grid / martingale stay OFF — Init refuses if enabled

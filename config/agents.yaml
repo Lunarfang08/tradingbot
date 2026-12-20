@@ -143,7 +143,7 @@ risk:
   # Live/demo day cap; walking replay uses replay_daily_trade_limit (below)
   daily_trade_limit: 10  # quality over quantity
   replay_daily_trade_limit: 500
-  consecutive_loss_stop: 2  # stop early after a bad streak
+  consecutive_loss_stop: 0  # disabled — losses must not stop the desk
   martingale_enabled: false
 
 # After a mistake: pause, cut stake, demand higher confidence; ease back on wins

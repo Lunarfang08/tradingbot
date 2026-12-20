@@ -6,7 +6,7 @@ integration: mt5_agent
 risk:
   daily_loss_limit_usd: 5.0
   daily_trade_limit: 10
-  consecutive_loss_stop: 2
+  consecutive_loss_stop: 0
 
 position:
   risk_percent_of_balance: 0.25

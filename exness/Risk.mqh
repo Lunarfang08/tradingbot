@@ -114,10 +114,7 @@ bool Risk_AllowNewTrade(long magic, int max_open, double daily_loss_pct, double 
       if(day_loss >= daily_loss_pct)
          return false;
    }
-   // Consecutive losses tracked via global variable
-   double consec = GlobalVariableGet("RaflayConsecLoss");
-   if(consec >= max_consec)
-      return false;
+   // Consecutive losses are tracked, but they must not block the next trade.
    return true;
 }
 

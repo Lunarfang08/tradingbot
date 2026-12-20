@@ -60,15 +60,17 @@ def test_risk_blocks_when_disabled():
     assert d.reason == "trading_disabled"
 
 
-def test_risk_consecutive_losses():
+def test_risk_consecutive_losses_do_not_halt():
     rm = RiskManager(
-        {"daily_trade_limit": 30, "consecutive_loss_stop": 3, "daily_loss_limit_usd": 100},
+        {"daily_trade_limit": 30, "consecutive_loss_stop": 2, "daily_loss_limit_usd": 100},
         {"trading_enabled": True},
     )
     assert rm.allow_trade().allowed
     rm.record_result(-2)
     rm.record_result(-2)
     rm.record_result(-2)
+    rm.state.halt_reason = "consecutive_loss_stop"
     d = rm.allow_trade()
-    assert d.allowed is False
-    assert d.reason == "consecutive_loss_stop"
+    assert d.allowed is True
+    assert d.reason == "ok"
+    assert rm.state.consecutive_losses == 3

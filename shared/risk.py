@@ -74,19 +74,15 @@ class RiskManager:
             return RiskDecision(False, "trading_disabled")
         if self.shared_cfg.get("emergency_stop", False):
             return RiskDecision(False, "emergency_stop")
+        # Consecutive losses are counted for stats only. They must not halt the desk.
+        if self.state.halt_reason == "consecutive_loss_stop":
+            self.state.halt_reason = None
         if self.state.halt_reason:
             return RiskDecision(False, self.state.halt_reason)
 
         daily_trade_limit = self.risk_cfg.get("daily_trade_limit", 30)
         if daily_trade_limit is not None and self.state.trades_today >= int(daily_trade_limit):
             return RiskDecision(False, "daily_trade_limit")
-
-        consec_stop = self.risk_cfg.get(
-            "consecutive_loss_stop", self.risk_cfg.get("MaxConsecutiveLosses", 3)
-        )
-        if consec_stop is not None and self.state.consecutive_losses >= int(consec_stop):
-            self.state.halt_reason = "consecutive_loss_stop"
-            return RiskDecision(False, "consecutive_loss_stop")
 
         # Fixed USD daily loss (Quotex) or percent (others)
         daily_loss_usd = self.risk_cfg.get("daily_loss_limit_usd")

@@ -44,7 +44,7 @@ risk:
   # Must match config/agents.yaml risk (desk SSOT) — startup asserts equality.
   daily_loss_limit_usd: 5.0
   daily_trade_limit: 10
-  consecutive_loss_stop: 2
+  consecutive_loss_stop: 0
 
 session:
   auto_reconnect: true

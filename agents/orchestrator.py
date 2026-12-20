@@ -189,7 +189,7 @@ class Desk:
         risk_cfg = self.agents_cfg
         if self.price_move_demo:
             # Keep hard loss/trade caps from agents.yaml; only relax cooldowns/careful
-            # for demo fill rate. Never null daily_loss / consecutive_loss_stop.
+            # for demo fill rate. Never null daily_loss. Consecutive-loss halt stays off.
             agent_demo = (self.price_move_demo.get("agent") or {})
             base_risk = dict(risk_cfg.get("risk") or {})
             demo_daily_loss = agent_demo.get("daily_loss_limit_usd")
