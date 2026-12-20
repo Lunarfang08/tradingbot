@@ -1,28 +1,98 @@
-# VPS deployment (demo / testnet)
+# Contabo VM deployment plan (Quotex + Binance + Exness)
 
-Keep `allow_live_trading: false` until the Project Owner authorizes live. Use demo Quotex, Exness demo MT5, and Binance demo/testnet only.
+Keep `allow_live_trading: false` until the Project Owner authorizes live. Use Quotex demo, Exness MT5 demo, and Binance demo/testnet only.
 
-This repo is **cross-platform**: same Python desks run on **macOS** (dev) and **Windows Contabo** (full stack with MT5). Prefer the Python Chrome launcher so Mac and Windows share one code path.
+This is the decided full-stack plan: **one Contabo Windows VM** that runs the same three platforms as a local Mac session.
 
-| OS | Quotex Chrome | Python desks | Exness MT5 |
-|----|---------------|--------------|------------|
-| macOS | `bash scripts/start_quotex_chrome.sh` or `python scripts/start_quotex_chrome.py` | `.venv/bin/python` | Wine / separate Windows (unsupported Wine path) |
-| Windows Contabo | `.\scripts\start_quotex_chrome.ps1` or `python scripts\start_quotex_chrome.py` | `.venv\Scripts\python.exe` | Native MetaTrader 5 + EA |
-| Linux | same as macOS (bash / python) | `.venv/bin/python` | Wine unsupported — use Windows for EA |
+- Quotex needs a real Chrome window (CDP on port `9222`).
+- Binance needs Python and demo API keys.
+- Exness needs **native MetaTrader 5**. Wine/Linux is unsupported for the EA.
 
-Chrome CDP stays `http://127.0.0.1:9222`. Profile data defaults to `logs/quotex_cdp_chrome` under the repo (no hardcoded `/Users/...` paths).
+One Windows box is required because MT5 will not run reliably on Linux in this project.
 
 ---
 
-## Recommended: Contabo Windows VPS (full stack)
+## Exact plan to buy
 
-Use **Cloud VPS 4 + Windows** (~4 vCPU / **8 GB RAM** / 100 GB) so Chrome + MT5 + Quotex/Binance desks fit like a local Mac session.
+| Item | Choose this |
+|------|-------------|
+| Provider | **Contabo** |
+| Plan | **Cloud VPS 4** |
+| CPU | **4 vCPU** |
+| RAM | **8 GB** |
+| Disk | **100 GB SSD** |
+| Port | **200 Mbit/s** |
+| Traffic | Unlimited (fair use) |
+| Snapshot | 1 included |
+| OS | **Windows Server 2022** (2025 is also fine) |
+| Access | **RDP** (Remote Desktop — like a remote Windows PC) |
+| Management | Unmanaged (you install Chrome, Python, MT5, and the repo) |
+| License | Contabo Windows Server licence (you cannot bring your own) |
+| Region | Closest Contabo location to the client's **Exness MT5 server** |
 
-### One-time setup (PowerShell as Administrator where needed)
+Buy here: [Contabo Windows VPS](https://contabo.com/en-us/windows-servers-vps/)
 
-1. Install **Google Chrome**, **Python 3.11+**, **Git**, **MetaTrader 5**.
-2. Clone the repo (example `C:\tradingbot`).
-3. Create venv and deps:
+### Why this size
+
+8 GB is the working size for this stack. Windows, Chrome, MT5, two Python desks, the dashboard, and the Exness bridge typically sit around 5–8 GB together.
+
+| Process | Approx RAM |
+|---------|------------|
+| Windows Server | 2.0–3.0 GB |
+| Chrome (Quotex + CDP) | 1.5–3.0 GB |
+| MT5 + EA | 0.5–1.5 GB |
+| Quotex desk | 0.3–0.8 GB |
+| Binance desk | 0.2–0.5 GB |
+| Dashboard + Exness bridge | 0.2–0.5 GB |
+
+If Chrome and MT5 start swapping, upgrade in the Contabo panel to **Cloud VPS 6** (6 vCPU / 12 GB RAM).
+
+### Price (confirm in the cart)
+
+Contabo's card price is the **server**. Windows adds a monthly licence. As of December 2026, Cloud VPS 4 Windows is about **€16–18 / month including VAT** on a 24-month term, and a bit higher on a 1-month term. Other regions add a small surcharge. **Pay only after the order page shows the Windows total.**
+
+### Do not buy these instead
+
+| Plan | Why it fails this bot |
+|------|------------------------|
+| Linux / Ubuntu | No native MT5 for Exness |
+| 2–4 GB Windows | Chrome + MT5 + desks run out of RAM |
+| macOS cloud | Unnecessary cost; Windows is the supported host |
+| Headless-only VPS with no RDP desktop | Quotex needs a visible Chrome DEMO login |
+
+---
+
+## What runs on the VM
+
+| Role | What you start | Notes |
+|------|----------------|-------|
+| Dashboard | `python -m dashboard.app` | Open `http://127.0.0.1:8787` on the VM |
+| Quotex Chrome | Dashboard **Start** on Quotex Chrome, or `python scripts/start_quotex_chrome.py` | Sign in to **DEMO**, open `/en/demo-trade` |
+| Quotex bot | Dashboard **Start** on Quotex bot | Attaches to Chrome on `127.0.0.1:9222` |
+| Binance bot | Dashboard **Start** on Binance bot | Demo API keys from `.env` |
+| Exness bridge | Dashboard **Start** on Exness bridge | Copies MT5 status into the dashboard |
+| Exness EA | MT5 with Algo Trading ON | Attach `RaflayExnessEA` to a demo chart |
+
+The dashboard Start buttons use the same Python Chrome launcher and Windows process control as Mac (`shared/desk_controls.py`).
+
+Chrome CDP stays `http://127.0.0.1:9222`. The Chrome profile lives under the repo (`logs/quotex_cdp_chrome`).
+
+---
+
+## Order checklist
+
+1. Contabo → **Cloud VPS 4** → **Windows Server 2022**.
+2. Pick the region nearest the Exness server name shown in MT5.
+3. Set a strong Administrator password. Save IP + RDP login in a private note.
+4. Optional: Auto Backup add-on.
+5. Confirm the cart includes the **Windows licence**.
+6. Connect with Microsoft Remote Desktop using the IP Contabo emails you.
+
+---
+
+## One-time setup on the VM (PowerShell)
+
+Install **Google Chrome**, **Python 3.11**, **Git**, and **MetaTrader 5**.
 
 ```powershell
 cd C:\tradingbot
@@ -32,106 +102,101 @@ pip install -r requirements.txt
 playwright install chromium
 ```
 
-4. Copy `.env` (never commit). Keep `allow_live_trading: false`.
-5. Print the runbook: `.\scripts\start_full_stack.ps1`
+Then:
 
-### Everyday run (four windows / dashboard Start buttons)
+1. Copy `.env` from `.env.example`. Fill **this client's** demo keys only. Never commit `.env`.
+2. Keep `allow_live_trading: false` in `config/shared.yaml`.
+3. Log into Exness **demo** in MT5 (`EXNESS_MT5_LOGIN` + server name).
+4. Copy `exness/*.mq5` and `exness/*.mqh` into `MQL5/Experts`.
+5. Copy `data/news_calendar.csv` to `MQL5/Files/news_calendar.csv`.
+6. Compile `RaflayExnessEA.mq5`. Attach it to a demo chart for a selected symbol (for example `EURUSDm`). Turn **Algo Trading** ON.
+7. Print the runbook: `.\scripts\start_full_stack.ps1`
+
+Do not use `scripts/setup_exness_mt5.sh` on Contabo. That script is Wine/Linux only.
+
+### Firewall
+
+- Allow RDP only from your IP when you can.
+- Keep the dashboard on `127.0.0.1:8787`. Do not publish port `8787` to the internet.
+- Binance API keys: spot trade allowed, **withdrawals off**.
+
+---
+
+## Everyday run from the dashboard
+
+On the VM, open PowerShell:
+
+```powershell
+cd C:\tradingbot
+.\.venv\Scripts\Activate.ps1
+python -m dashboard.app
+```
+
+Then in Chrome on the VM open **http://127.0.0.1:8787** and:
+
+1. **Start** Quotex Chrome.
+2. In that Chrome window, sign in to Quotex **DEMO** and open the demo trade page.
+3. **Start** Quotex bot.
+4. **Start** Binance bot (demo keys must already be in `.env`).
+5. Open MT5, confirm the EA is on the chart and Algo Trading is ON.
+6. **Start** Exness bridge.
+7. Turn **Trading enabled** on only when you want demo entries.
+
+Leave the dedicated Quotex Chrome window open. Leave MT5 open.
+
+### RDP / 24×7
+
+Closing Remote Desktop can stop Chrome and MT5. Keep a disconnected session alive, or use auto-logon plus startup tasks. After you disconnect, confirm CDP `:9222` and MT5 are still running.
+
+---
+
+## Terminal backup (same VM)
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 python -m dashboard.app
 .\scripts\start_quotex_chrome.ps1
 # Sign in to Quotex DEMO in that Chrome, open /en/demo-trade
-$env:TELEGRAM_ENABLED='false'; python -m agents.orchestrator --platform quotex --live-demo
-$env:TELEGRAM_ENABLED='false'; python -m agents.orchestrator --platform binance --live-demo
+python -m agents.orchestrator --platform quotex
+python -m agents.orchestrator --platform binance
 python scripts\exness_status_bridge.py
 ```
-
-Dashboard Start/Stop uses the same Python Chrome launcher and Windows-safe process kill (`taskkill`), so Mac and Contabo share `shared/desk_controls.py`.
-
-### Exness MT5 EA (on the same Windows box)
-
-1. Log into Exness **demo** (`EXNESS_MT5_LOGIN` + server name).
-2. Copy `exness/*.mq5` + `exness/*.mqh` into `MQL5/Experts` (and include path as needed).
-3. Copy `data/news_calendar.csv` → `MQL5/Files/news_calendar.csv`.
-4. Compile `RaflayExnessEA.mq5`, attach to EURUSD M15 demo chart.
-5. Allow WebRequest URLs for Telegram if notifications are enabled.
-6. Keep Algo Trading ON. Do not rely on `scripts/setup_exness_mt5.sh` (Wine/Linux only).
-
-### RDP / 24×7 tip
-
-Closing Remote Desktop can stop GUI apps (Chrome, MT5). Keep a disconnected session, use auto-logon + startup tasks, or a tool that leaves Session 0 apps running. Confirm CDP `:9222` and MT5 stay up after you disconnect.
-
----
-
-## Linux VPS (Quotex + Binance + dashboard only)
-
-Skip this path if you need Exness MT5 on the same machine.
-
-1. Provision Ubuntu 22.04+, install Python 3.11+, git.
-2. Clone the repo, create `.venv`, `pip install -r requirements.txt`, `playwright install chromium`.
-3. Copy `.env` securely. Set `config/*/yaml` as needed.
-4. Run under **systemd** (examples):
-
-```ini
-# /etc/systemd/system/raflay-dashboard.service
-[Unit]
-Description=RAFLAY dashboard
-After=network.target
-
-[Service]
-WorkingDirectory=/opt/tradingbot
-ExecStart=/opt/tradingbot/.venv/bin/python -m dashboard.app
-Restart=on-failure
-EnvironmentFile=/opt/tradingbot/.env
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```ini
-# /etc/systemd/system/raflay-sentinel-quotex.service
-[Unit]
-Description=RAFLAY Sentinel Quotex demo
-After=network.target
-
-[Service]
-WorkingDirectory=/opt/tradingbot
-ExecStart=/opt/tradingbot/.venv/bin/python -m agents.orchestrator --platform quotex --live-demo
-Restart=on-failure
-EnvironmentFile=/opt/tradingbot/.env
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Optional: `scripts/telegram_command_listener.py` as another unit for `/stop`.
-
-Quotex tip: start Chrome with `python scripts/start_quotex_chrome.py` (or the `.sh` wrapper), sign in on DEMO, then start the desk. For headless-only later: save storage state after a headed login, then set `session.headless: true`.
 
 ---
 
 ## macOS (local development)
 
-Same as before:
+The same repo runs on a Mac for development. Exness MT5 still needs Windows for a supported EA session.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 playwright install chromium
-bash scripts/start_quotex_chrome.sh   # or: python scripts/start_quotex_chrome.py
 python -m dashboard.app
-python -m agents.orchestrator --platform quotex --live-demo
 ```
 
-`config/quotex.yaml` uses a **repo-relative** `chrome_user_data_dir` (`logs/quotex_chrome_profile`) so the same file works on Mac and Contabo.
+Then use the dashboard Start buttons, or:
+
+```bash
+python scripts/start_quotex_chrome.py
+python -m agents.orchestrator --platform quotex
+python -m agents.orchestrator --platform binance
+```
+
+`config/quotex.yaml` uses a repo-relative Chrome profile path, so Mac and Contabo share one config.
+
+---
+
+## Linux VPS
+
+Use Linux only if the client will run **Quotex + Binance + dashboard** and will **not** run Exness on that machine. For the decided three-platform stack, use the Contabo Windows plan above.
 
 ---
 
 ## Safety
 
-- Dashboard emergency stop and Telegram `/stop` both set `emergency_stop: true`.
+- Dashboard **Emergency stop** and Telegram `/stop` both halt new trades.
 - Do not enable Binance withdrawal permissions on bot API keys.
-- Rotate credentials if they were shared in insecure chat.
-- One VPS + one `.env` per client — never reuse your Mac secrets on a client box.
+- One VM + one `.env` per client. Never reuse another person's secrets.
+- Real-money trading stays locked by `allow_live_trading: false`.

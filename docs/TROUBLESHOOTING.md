@@ -7,7 +7,7 @@
 | `waiting_candles` forever | No WS/DOM candles and no CSV | Pass `--candles-csv`, run `scripts/capture_quotex_ws.py` to calibrate, or wait for feed; check `logs/quotex_ws/` |
 | Login stuck / captcha | Site security | Complete captcha manually in the opened browser; re-run. Do not bypass. |
 | Settlement always `invalid` | WS settlement not matched / UI history empty | Capture frames, check `TradeWatcher` logs; ensure `--live-demo` with `trading_enabled: true` on **demo** only |
-| Payout filter blocks all | Selector miss or low payout | Retune `selectors.payout_label` in `config/quotex.yaml`; confirm asset payout ≥ 80% |
+| Payout filter blocks all | Selector miss or low payout | Retune `selectors.payout_label` in `config/quotex.yaml`; confirm asset payout ≥ 85% |
 | Session drops | Cookie expiry | `session.auto_reconnect: true`; raise `max_reconnect_attempts` |
 
 ## Binance
