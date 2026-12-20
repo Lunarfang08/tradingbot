@@ -16,6 +16,7 @@ import argparse
 import csv
 import json
 import logging
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -43,6 +44,10 @@ def discover_mt5_files_dirs() -> list[Path]:
         home / ".wine",
         ROOT / "logs" / "exness_mt5_files",  # optional manual drop folder
     ]
+    # Native Windows MT5 stores EA files under AppData, not under the Wine paths.
+    appdata = Path(os.environ["APPDATA"]) if os.environ.get("APPDATA") else None
+    if appdata is not None:
+        roots.append(appdata / "MetaQuotes")
     for root in roots:
         if not root.exists():
             continue
