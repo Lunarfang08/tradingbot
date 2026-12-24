@@ -18,12 +18,28 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001
+            pass
+
+
+_configure_stdio()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("exness_agent_desk")
 
 
 def _bridge_loop(poll: float = 5.0) -> None:
-    from scripts.exness_status_bridge import discover_mt5_files_dirs, import_deals, import_status, sync_emergency
+    from scripts.exness_status_bridge import (
+        discover_mt5_files_dirs,
+        import_deals,
+        import_status,
+        reconcile_open_trades,
+        sync_emergency,
+    )
     from shared.config_loader import load_env
     from shared.desk_controls import publish_exness_desk_controls
     from shared.ledger import Ledger
@@ -35,8 +51,9 @@ def _bridge_loop(poll: float = 5.0) -> None:
             dirs = discover_mt5_files_dirs() or [ROOT / "logs" / "exness_mt5_files"]
             sync_emergency(dirs)
             publish_exness_desk_controls(dirs)
-            import_status(dirs)
+            status_raw = import_status(dirs)
             import_deals(dirs, ledger)
+            reconcile_open_trades(dirs, ledger, status_raw if isinstance(status_raw, dict) else None)
         except Exception as exc:  # noqa: BLE001
             logger.exception("bridge tick failed: %s", exc)
         time.sleep(max(1.0, poll))

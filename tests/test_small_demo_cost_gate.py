@@ -35,7 +35,7 @@ def test_profile_is_small_demo_only_with_exit_protection():
     assert shared['allow_live_trading'] is False
     assert cfg['platforms']['quotex']['stake']==1
     bn=cfg['platforms']['binance']
-    assert bn['min_notional_usdt']==bn['max_notional_usdt']==12 and bn['hold_minutes']==10
+    assert bn['min_notional_usdt']==bn['max_notional_usdt']==12 and bn['hold_minutes']==180
     assert cfg['llm']['enabled'] and cfg['llm']['veto_enabled'] and cfg['llm']['require_review']
     assert cfg['llm_predictor']['mode']=='advisor' and cfg['llm_predictor']['only_on_rule_setup']
     exits=load_yaml('config/binance.yaml')['exits']

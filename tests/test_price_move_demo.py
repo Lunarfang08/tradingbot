@@ -26,7 +26,14 @@ def demo(tmp_path, monkeypatch):
     def load_config(path):
         cfg = original_load(path)
         if "price_move_demo" in cfg:
-            cfg["price_move_demo"]["agent"].update(lookback_seconds=1, min_profit_probability=0)
+            cfg["price_move_demo"]["agent"].update(
+                lookback_seconds=1,
+                min_profit_probability=0,
+                min_move_bps={**cfg["price_move_demo"]["agent"]["min_move_bps"], "binance": 4},
+            )
+            for plat in ("quotex", "binance", "exness"):
+                if plat in (cfg.get("platforms") or {}):
+                    cfg["platforms"][plat]["strategy_mode"] = "price_move"
         return cfg
 
     monkeypatch.setattr(orchestrator, "load_yaml", load_config)

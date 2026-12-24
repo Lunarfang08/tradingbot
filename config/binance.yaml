@@ -8,7 +8,7 @@ pairs:
   - ETH/USDT
   - BTC/USDT
 
-timeframe: 15m
+timeframe: 1h
 
 position:
   # ~0.5% of ~$5k USDT ≈ $25 per trade (keep small while agents learn)
@@ -17,11 +17,11 @@ position:
   max_notional_usdt: 12
 
 exits:
-  # Safer 1:2 reward:risk — let winners pay for losers
-  stop_loss_percent: 1.5
-  take_profit_percent: 3.0
+  # Backtested 1:2.25 reward:risk on 1h BTC/ETH — clears 20 bps round-trip fees
+  stop_loss_percent: 2.0
+  take_profit_percent: 4.5
   trailing_stop_enabled: true
-  trailing_stop_percent: 1.0
+  trailing_stop_percent: 1.5
 
 orders:
   entry_type: market  # market | limit
@@ -45,10 +45,10 @@ strategy:
 
 risk:
   # Must match config/agents.yaml risk (desk SSOT) — startup asserts equality.
-  daily_loss_limit_usd: 5.0
-  daily_loss_limit_percent: 5.0
-  daily_trade_limit: 10
-  max_open_positions: 1
+  daily_loss_limit_usd: 0.0
+  daily_loss_limit_percent: 0.0
+  daily_trade_limit: 200
+  max_open_positions: 2
   consecutive_loss_stop: 0
 
 backtest:

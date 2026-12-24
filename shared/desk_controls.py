@@ -15,7 +15,7 @@ import os
 import socket
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -106,8 +106,30 @@ EXNESS_ASSET_OPTIONS = [
 
 EXNESS_CONTROLS_NAME = "raflay_desk_controls.ini"
 EXNESS_DROP_DIR = ROOT / "logs" / "exness_mt5_files"
-DEFAULT_EXNESS_MOVE_BPS = 8.0
+DEFAULT_EXNESS_MOVE_BPS = 5.0
 DEFAULT_EXNESS_ASSETS = ["BTCUSDm", "EURUSDm", "GBPUSDm", "USDJPYm"]
+
+STRATEGY_MODE_OPTIONS = ("price_move", "trend_breakout")
+
+# Research-backed optimal defaults (data/binance_long 1h backtest + Exness spread realities).
+BEST_DEFAULTS: dict[str, Any] = {
+    "min_confidence": 0.60,
+    "min_move_bps": {
+        "quotex": 3.0,
+        "binance": 28.0,  # > ~20 bps round-trip Binance spot taker fees
+        "exness": 5.0,
+    },
+    "strategy_mode": {
+        "quotex": "price_move",
+        "binance": "trend_breakout",
+        "exness": "trend_breakout",
+    },
+    "assets": {
+        "quotex": ["EURUSD", "GBPUSD", "EURUSD_OTC", "GBPUSD_OTC"],
+        "binance": ["BTC/USDT", "ETH/USDT"],
+        "exness": ["BTCUSDm", "EURUSDm", "GBPUSDm", "USDJPYm"],
+    },
+}
 
 
 def _now() -> str:
@@ -295,7 +317,25 @@ def service_status(service: str) -> dict[str, Any]:
         else:
             detail = "Not running"
     else:
-        detail = "Bridge running" if owned else "Not running"
+        detail = "Agent + bridge running" if owned else "Not running"
+
+    op_durations = read_operator_controls().get("run_duration_minutes") or {}
+    saved_duration = op_durations.get(service)
+    duration_minutes = registry.get("duration_minutes", saved_duration)
+    try:
+        duration_minutes = int(duration_minutes) if duration_minutes not in (None, "", 0) else None
+    except (TypeError, ValueError):
+        duration_minutes = None
+    stop_at = registry.get("stop_at") if running else None
+    remaining_seconds: int | None = None
+    if running and stop_at:
+        try:
+            stop_dt = datetime.fromisoformat(str(stop_at).replace("Z", "+00:00"))
+            if stop_dt.tzinfo is None:
+                stop_dt = stop_dt.replace(tzinfo=timezone.utc)
+            remaining_seconds = max(0, int((stop_dt - datetime.now(timezone.utc)).total_seconds()))
+        except ValueError:
+            remaining_seconds = None
 
     return {
         "ok": True,
@@ -305,6 +345,9 @@ def service_status(service: str) -> dict[str, Any]:
         "owned": bool(owned),
         "pid": int(pid) if pid and running else None,
         "started_at": registry.get("started_at"),
+        "duration_minutes": duration_minutes,
+        "stop_at": stop_at,
+        "remaining_seconds": remaining_seconds,
         "log": registry.get("log") or str(_log_path(service)),
         "detail": detail,
     }
@@ -492,7 +535,116 @@ def set_assets(
     return {"ok": True, **asset_catalog()}
 
 
+def effective_strategy_modes() -> dict[str, str]:
+    agents = load_yaml("config/agents.yaml")
+    plats = agents.get("platforms") or {}
+    base = {
+        "quotex": str((plats.get("quotex") or {}).get("strategy_mode") or "price_move"),
+        "binance": str((plats.get("binance") or {}).get("strategy_mode") or "trend_breakout"),
+        "exness": str((plats.get("exness") or {}).get("strategy_mode") or "trend_breakout"),
+    }
+    op = read_operator_controls().get("strategy_mode") or {}
+    for key in ("quotex", "binance", "exness"):
+        val = str(op.get(key) or "").strip().lower()
+        if val in STRATEGY_MODE_OPTIONS:
+            base[key] = val
+    return base
+
+
+def set_strategy_mode(
+    *,
+    quotex: str | None = None,
+    binance: str | None = None,
+    exness: str | None = None,
+) -> dict[str, Any]:
+    data = read_operator_controls()
+    modes = dict(data.get("strategy_mode") or {})
+    for key, val in (("quotex", quotex), ("binance", binance), ("exness", exness)):
+        if val is None:
+            continue
+        cleaned = str(val).strip().lower()
+        if cleaned not in STRATEGY_MODE_OPTIONS:
+            return {"ok": False, "error": f"Invalid strategy mode for {key}: {val}"}
+        if key == "quotex" and cleaned != "price_move":
+            return {"ok": False, "error": "Quotex binary desk supports price_move mode only"}
+        modes[key] = cleaned
+    data["strategy_mode"] = modes
+    data["updated_at"] = _now()
+    _write_json(OPERATOR_PATH, data)
+    publish_exness_desk_controls()
+    return {"ok": True, "strategy_mode": effective_strategy_modes()}
+
+
+def set_service_duration(service: str, duration_minutes: int | None) -> dict[str, Any]:
+    """Set per-bot run duration (minutes). None or 0 = unlimited. Updates live stop_at if running."""
+    if service not in SERVICES:
+        return {"ok": False, "error": f"unknown service: {service}"}
+    mins: int | None
+    if duration_minutes is None or int(duration_minutes) <= 0:
+        mins = None
+    else:
+        mins = int(duration_minutes)
+        if mins > 7 * 24 * 60:
+            return {"ok": False, "error": "duration must be at most 168 hours (10080 minutes)"}
+    op = read_operator_controls()
+    durs = dict(op.get("run_duration_minutes") or {})
+    durs[service] = mins
+    op["run_duration_minutes"] = durs
+    op["updated_at"] = _now()
+    _write_json(OPERATOR_PATH, op)
+
+    registry = _read_registry()
+    entry = registry.get("services", {}).get(service)
+    if entry:
+        entry["duration_minutes"] = mins
+        if mins is not None:
+            entry["stop_at"] = (datetime.now(timezone.utc) + timedelta(minutes=mins)).isoformat()
+        else:
+            entry["stop_at"] = None
+        _write_registry(registry)
+    return {"ok": True, **service_status(service)}
+
+
+def enforce_service_timers() -> list[str]:
+    """Stop any running service whose individual stop_at timer has elapsed."""
+    stopped: list[str] = []
+    registry = _read_registry()
+    services = dict(registry.get("services") or {})
+    now = datetime.now(timezone.utc)
+    for name, entry in services.items():
+        if name not in SERVICES or not isinstance(entry, dict):
+            continue
+        stop_at = entry.get("stop_at")
+        if not stop_at:
+            continue
+        try:
+            stop_dt = datetime.fromisoformat(str(stop_at).replace("Z", "+00:00"))
+            if stop_dt.tzinfo is None:
+                stop_dt = stop_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            continue
+        if now >= stop_dt:
+            res = stop_service(name)
+            if res.get("stopped") or not res.get("running"):
+                stopped.append(name)
+    return stopped
+
+
+def apply_best_defaults() -> dict[str, Any]:
+    """Reset operator controls to researched best settings (no loss lockouts, fee-aware thresholds)."""
+    op = read_operator_controls()
+    op["min_confidence"] = float(BEST_DEFAULTS["min_confidence"])
+    op["min_move_bps"] = dict(BEST_DEFAULTS["min_move_bps"])
+    op["strategy_mode"] = dict(BEST_DEFAULTS["strategy_mode"])
+    op["assets"] = {k: list(v) for k, v in BEST_DEFAULTS["assets"].items()}
+    op["updated_at"] = _now()
+    _write_json(OPERATOR_PATH, op)
+    publish_exness_desk_controls()
+    return {"ok": True, "applied": BEST_DEFAULTS, **controls_snapshot()}
+
+
 def controls_snapshot() -> dict[str, Any]:
+    enforce_service_timers()
     shared = load_shared()
     floors = _config_floors()
     move = effective_move_threshold_bps()
@@ -503,12 +655,14 @@ def controls_snapshot() -> dict[str, Any]:
             "min_confidence": round(effective_min_confidence(), 4),
             "config_floors": {k: round(v, 4) for k, v in floors.items()},
             "operator_override": read_operator_controls().get("min_confidence"),
-            "hint": "Applies to Quotex, Binance, and Exness. Higher = pickier. Safe default 0.80.",
+            "hint": "Best default: 0.60. Higher = fewer trades; lower = more entries.",
         },
         "move_threshold_bps": {
             **{k: round(v, 4) for k, v in move.items()},
-            "hint": "Safe defaults: Quotex 3, Binance 8, Exness 4. Exness also scales by confidence.",
+            "hint": "Best defaults: Quotex 3, Binance 28 (above 20bps fees), Exness 5.",
         },
+        "strategy_mode": effective_strategy_modes(),
+        "best_defaults": BEST_DEFAULTS,
         "assets": asset_catalog(),
         "safety": {
             "trading_enabled": bool(shared.get("trading_enabled", False)),
@@ -524,12 +678,34 @@ def controls_snapshot() -> dict[str, Any]:
     }
 
 
-def start_service(service: str) -> dict[str, Any]:
+def start_service(service: str, *, duration_minutes: int | None = None) -> dict[str, Any]:
     if service not in SERVICES:
         return {"ok": False, "error": f"unknown service: {service}"}
+    if duration_minutes is not None:
+        set_service_duration(service, duration_minutes)
     current = service_status(service)
     if current.get("running"):
+        if duration_minutes is not None:
+            return {"ok": True, "already_running": True, **service_status(service)}
         return {"ok": True, "already_running": True, **current}
+
+    def _finalize_timer(res: dict[str, Any]) -> dict[str, Any]:
+        if not res.get("ok"):
+            return res
+        op_durs = read_operator_controls().get("run_duration_minutes") or {}
+        mins = duration_minutes if duration_minutes is not None else op_durs.get(service)
+        try:
+            mins_i = int(mins) if mins not in (None, "", 0) else None
+        except (TypeError, ValueError):
+            mins_i = None
+        if mins_i and mins_i > 0:
+            reg = _read_registry()
+            entry = reg.get("services", {}).get(service)
+            if entry:
+                entry["duration_minutes"] = mins_i
+                entry["stop_at"] = (datetime.now(timezone.utc) + timedelta(minutes=mins_i)).isoformat()
+                _write_registry(reg)
+        return {**res, **service_status(service)}
 
     if service == "chrome":
         launcher = ROOT / "scripts" / "start_quotex_chrome.py"
@@ -538,14 +714,14 @@ def start_service(service: str) -> dict[str, Any]:
                 "ok": False,
                 "error": f"Chrome launcher missing. Expected {launcher.name} ({chrome_launcher_hint()})",
             }
-        return _spawn(service, [_python(), str(launcher)])
+        return _finalize_timer(_spawn(service, [_python(), str(launcher)]))
 
     if service == "exness":
         # Bridge + Python agent desk (EA is executor-only; same careful path as Quotex/Binance).
         launcher = ROOT / "scripts" / "run_exness_agent_desk.py"
         if not launcher.exists():
-            return _spawn(service, [_python(), str(ROOT / "scripts" / "exness_status_bridge.py")])
-        return _spawn(service, [_python(), str(launcher)], env={"TELEGRAM_ENABLED": "false"})
+            return _finalize_timer(_spawn(service, [_python(), str(ROOT / "scripts" / "exness_status_bridge.py")]))
+        return _finalize_timer(_spawn(service, [_python(), str(launcher)], env={"TELEGRAM_ENABLED": "false"}))
 
     if service == "quotex" and not _chrome_port_open():
         return {
@@ -571,7 +747,7 @@ def start_service(service: str) -> dict[str, Any]:
             "error": f"{SERVICE_LABELS.get(service, service)} exited immediately. Check the last log lines:\n{tail}".strip(),
             "log": str(log_path),
         }
-    return result
+    return _finalize_timer(result)
 
 
 def _collect_service_pids(service: str) -> list[int]:

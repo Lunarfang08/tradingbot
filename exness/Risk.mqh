@@ -75,6 +75,19 @@ bool Risk_SendMarket(MqlTradeRequest &req, MqlTradeResult &res)
    return false;
 }
 
+int Risk_CountOpenTotal(long magic)
+{
+   int count = 0;
+   for(int i = PositionsTotal() - 1; i >= 0; i--)
+   {
+      ulong ticket = PositionGetTicket(i);
+      if(ticket == 0) continue;
+      if(PositionGetInteger(POSITION_MAGIC) == magic)
+         count++;
+   }
+   return count;
+}
+
 int Risk_CountOpen(long magic)
 {
    int count = 0;
@@ -95,10 +108,13 @@ bool Risk_AllowNewTrade(long magic, int max_open, double daily_loss_pct, double 
    double equity = AccountInfoDouble(ACCOUNT_EQUITY);
    double balance = AccountInfoDouble(ACCOUNT_BALANCE);
    if(balance <= 0) return false;
-   double dd = (balance - equity) / balance * 100.0;
-   if(dd >= max_dd_pct)
-      return false;
-   // Daily loss approximated vs day-start balance is simplified here:
+   if(max_dd_pct > 0)
+   {
+      double dd = (balance - equity) / balance * 100.0;
+      if(dd >= max_dd_pct)
+         return false;
+   }
+   // Daily loss cap disabled when daily_loss_pct <= 0 (no next-day lockout).
    static double day_start_equity = 0;
    static int day = -1;
    MqlDateTime dt;
@@ -108,7 +124,7 @@ bool Risk_AllowNewTrade(long magic, int max_open, double daily_loss_pct, double 
       day = dt.day;
       day_start_equity = equity;
    }
-   if(day_start_equity > 0)
+   if(daily_loss_pct > 0 && day_start_equity > 0)
    {
       double day_loss = (day_start_equity - equity) / day_start_equity * 100.0;
       if(day_loss >= daily_loss_pct)

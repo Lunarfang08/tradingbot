@@ -132,7 +132,7 @@ class PaperComparison:
         price = ask if self.binary else ask * (1 + self.slip)
         midnight = datetime.fromtimestamp(now, timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
         with self.ledger._connect() as db:
-            if arm not in {"veto", "v2_llm_model", "v2_llm_rules"}:
+            if arm not in {"veto", "v2_llm_model", "v2_llm_rules"} and self.loss_limit > 0:
                 daily = db.execute("SELECT coalesce(sum(pnl),0) FROM demo_paper WHERE platform=? AND arm=? AND closed>=?",
                                    (self.platform, arm, midnight.timestamp())).fetchone()[0]
                 if daily <= -self.loss_limit:

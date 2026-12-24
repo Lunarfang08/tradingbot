@@ -532,7 +532,60 @@ class TradeWatcher:
                     pass
                 continue
 
-            # Other platforms: Expiry timeout without settlement → invalid
+            # Other platforms (e.g., Exness): reconcile EA acks, flat heartbeat, and expiry timeout.
+            if self.platform == "exness":
+                try:
+                    from exness.agent_io import read_acks, read_ea_status
+
+                    acks = read_acks()
+                    ack = acks.get(key)
+                    if ack:
+                        ack_res = str(ack.get("result") or "").lower()
+                        if ack_res.startswith("rejected") or ack_res.startswith("ignored"):
+                            self.ledger.update_trade_result(
+                                key,
+                                "invalid",
+                                0.0,
+                                extra={"closed_via": "ea_ack_rejected", "ack_result": ack_res},
+                            )
+                            settled.append({"key": key, "result": "invalid", "pnl": 0.0})
+                            continue
+                    opened_raw = row.get("opened_at") or ""
+                    age_s = 0.0
+                    if opened_raw:
+                        opened_dt = datetime.fromisoformat(str(opened_raw).replace("Z", "+00:00"))
+                        if opened_dt.tzinfo is None:
+                            opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+                        age_s = (now - opened_dt).total_seconds()
+                    ea_status = read_ea_status() or {}
+                    ea_total = ea_status.get("total_open_count")
+                    ea_open = ea_status.get("open_count")
+                    ea_sym = _norm_asset(ea_status.get("symbol") or "").rstrip("M")
+                    row_sym = _norm_asset(asset).rstrip("M")
+                    ea_flat = (
+                        (ea_total is not None and int(ea_total) == 0)
+                        or (ea_open is not None and int(ea_open) == 0 and ea_sym and ea_sym == row_sym)
+                    )
+                    if ea_flat and age_s >= 90:
+                        self.ledger.update_trade_result(
+                            key,
+                            "invalid",
+                            0.0,
+                            extra={"closed_via": "ea_flat_reconcile", "age_s": round(age_s, 1)},
+                        )
+                        settled.append({"key": key, "result": "invalid", "pnl": 0.0})
+                        continue
+                    if not expiry_at and age_s >= 1800:
+                        self.ledger.update_trade_result(
+                            key,
+                            "invalid",
+                            0.0,
+                            extra={"closed_via": "exness_stale_expiry", "age_s": round(age_s, 1)},
+                        )
+                        settled.append({"key": key, "result": "invalid", "pnl": 0.0})
+                        continue
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("exness reconcile skip: %s", exc)
             if expiry_at:
                 try:
                     from datetime import timedelta

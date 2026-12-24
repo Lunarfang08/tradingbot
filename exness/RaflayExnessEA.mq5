@@ -18,29 +18,29 @@ input string SymbolList            = "EURUSD,GBPUSD,USDJPY";
 input string EntryMode             = "agent";
 input int    LookbackSeconds       = 60;
 input double MinMoveBps            = 8.0;    // aligned with agents.yaml exness floor
-input int    EntryCooldownSeconds  = 300;   // no revenge spam
+input int    EntryCooldownSeconds  = 30;    // anti-double-click only
 input ENUM_TIMEFRAMES TradeTF      = PERIOD_M15;  // ATR / structure TF aligned with strategy doc
 input int    RiskPercentX100       = 25;    // 0.25% of equity per trade
 input double MaxLot                = 0.10;  // hard cap — never allow wild BTC lots again
-input double SL_ATR_Mult           = 1.5;
-input double TP_RR                 = 2.0;   // 1:2 reward:risk
-input bool   TrailingEnabled       = false;
-input double TrailingATR_Mult      = 1.0;
+input double SL_ATR_Mult           = 1.8;
+input double TP_RR                 = 2.2;   // 1:2.2 reward:risk
+input bool   TrailingEnabled       = true;
+input double TrailingATR_Mult      = 1.2;
 input int    TrailingTimerSeconds  = 15;    // heartbeat / trail only — never places entries
-input int    MaxSpreadPoints       = 25;    // skip wide-spread fills on majors
+input int    MaxSpreadPoints       = 40;    // allow majors + BTC spreads on demo
 input bool   NewsFilterEnabled     = true;
 input int    NewsPauseMinutes      = 30;
 input string NewsCalendarFile      = "news_calendar.csv";
 input string NewsCurrencies        = "USD,EUR,GBP";
-input bool   SessionFilterEnabled  = true;
-input int    SessionStartHour      = 7;
-input int    SessionEndHour        = 21;
-input int    MaxOpenTrades         = 1;
+input bool   SessionFilterEnabled  = false; // disabled so timed runs (1h/4h/5h) and BTC work 24/7
+input int    SessionStartHour      = 0;
+input int    SessionEndHour        = 24;
+input int    MaxOpenTrades         = 1;     // per symbol (allows concurrent trades across symbols)
 input double MinProfitProbabilityPercent = 0.0;  // same as Quotex/Binance demo (0 = do not block)
-input double DailyLossPercent      = 3.0;
-input double MaxDrawdownPercent    = 10.0;
-input int    MaxConsecutiveLosses  = 0;  // 0 = do not stop after a losing streak
-input int    PauseSecondsAfterLoss = 180;   // careful mode parity
+input double DailyLossPercent      = 0.0;   // 0 = no next-day lockout after losses
+input double MaxDrawdownPercent    = 0.0;   // 0 = disabled on demo (MaxLot + SL protect equity)
+input int    MaxConsecutiveLosses  = 0;     // 0 = do not stop after a losing streak
+input int    PauseSecondsAfterLoss = 0;     // 0 = no post-loss pause
 input bool   CloseOnOpposite       = true;
 // STRATEGY.md: hedging / grid / martingale stay OFF — Init refuses if enabled
 input bool   HedgingEnabled        = false;
@@ -152,18 +152,19 @@ double Exness_EffectiveMinMoveBps()
 {
    double base = MinMoveBps;
    if(g_desk_have_file && g_desk_min_move > 0)
-      base = MathMax(base, g_desk_min_move);
-   double conf = (g_desk_have_file && g_desk_min_conf > 0) ? g_desk_min_conf : 0.80;
-   // Same pickiness idea as Quotex/Binance: higher confidence → require a larger move
-   double scale = MathMax(1.0, conf / 0.50);
+      base = g_desk_min_move;
+   // In agent mode Python already applies all strategy & threshold filters.
+   if(Exness_IsAgentMode())
+      return MathMax(0.05, base);
+   double conf = (g_desk_have_file && g_desk_min_conf > 0) ? g_desk_min_conf : 0.65;
+   double scale = MathMax(1.0, conf / 0.65);
    return MathMax(0.05, base * scale);
 }
 
 double Exness_LotConfidenceMult()
 {
-   double conf = (g_desk_have_file && g_desk_min_conf > 0) ? g_desk_min_conf : 0.80;
-   // At 0.80 → 0.45x size; at 0.50 → 0.75x; floor 0.25
-   return MathMax(0.25, 1.25 - conf);
+   double conf = (g_desk_have_file && g_desk_min_conf > 0) ? g_desk_min_conf : 0.65;
+   return MathMax(0.50, MathMin(1.0, 1.30 - conf * 0.50));
 }
 
 bool Exness_SymbolAllowed()
@@ -211,9 +212,10 @@ void Exness_WriteStatusHeartbeat(const string state, const string last_signal)
    bool spread_blocked = (state == "blocked_spread");
    string alert = spread_blocked ? "spread too wide" : "";
    int opens = Risk_CountOpen(MagicNumber);
+   int total_opens = Risk_CountOpenTotal(MagicNumber);
    string json = StringFormat(
       "{\"platform\":\"exness\",\"state\":\"%s\",\"updated_at\":\"%s\",\"demo\":%s,"
-      "\"emergency_stop\":%s,\"open_count\":%d,\"symbol\":\"%s\",\"magic\":%d,"
+      "\"emergency_stop\":%s,\"open_count\":%d,\"total_open_count\":%d,\"symbol\":\"%s\",\"magic\":%d,"
       "\"connected\":%s,\"entry_mode\":\"%s\",\"last_signal\":{\"asset\":\"%s\",\"side\":\"%s\"},"
       "\"healthy\":%s,\"alerts\":[\"%s\"]}",
       state,
@@ -221,6 +223,7 @@ void Exness_WriteStatusHeartbeat(const string state, const string last_signal)
       demo,
       emergency,
       opens,
+      total_opens,
       _Symbol,
       MagicNumber,
       TerminalInfoInteger(TERMINAL_CONNECTED) ? "true" : "false",
@@ -287,14 +290,22 @@ void Exness_WriteTickFile()
 
 void Exness_WriteAgentAck(const string cmd_id, const string result)
 {
+   string body = "id=" + cmd_id + "\n"
+      + "result=" + result + "\n"
+      + "symbol=" + _Symbol + "\n"
+      + "ts=" + IntegerToString((int)TimeCurrent()) + "\n";
    int h = FileOpen("raflay_agent_ack.ini", FILE_WRITE|FILE_TXT|FILE_ANSI);
-   if(h == INVALID_HANDLE)
-      return;
-   FileWriteString(h, "id=" + cmd_id + "\n");
-   FileWriteString(h, "result=" + result + "\n");
-   FileWriteString(h, "symbol=" + _Symbol + "\n");
-   FileWriteString(h, "ts=" + IntegerToString((int)TimeCurrent()) + "\n");
-   FileClose(h);
+   if(h != INVALID_HANDLE)
+   {
+      FileWriteString(h, body);
+      FileClose(h);
+   }
+   h = FileOpen("raflay_agent_ack.ini", FILE_WRITE|FILE_TXT|FILE_ANSI|FILE_COMMON);
+   if(h != INVALID_HANDLE)
+   {
+      FileWriteString(h, body);
+      FileClose(h);
+   }
 }
 
 bool Exness_ConsumeAgentCommand()
@@ -339,6 +350,7 @@ bool Exness_ConsumeAgentCommand()
    else
    {
       FileDelete(fname);
+      FileDelete(fname, FILE_COMMON);
       Exness_WriteAgentAck(cmd_id, "ignored_action");
       return false;
    }
@@ -346,6 +358,7 @@ bool Exness_ConsumeAgentCommand()
    bool ok = Exness_TryEntry(signal, "agent:" + cmd_id);
    g_last_agent_cmd_id = cmd_id;
    FileDelete(fname);
+   FileDelete(fname, FILE_COMMON);
    Exness_WriteAgentAck(cmd_id, ok ? "filled" : "rejected");
    return ok;
 }
@@ -707,16 +720,21 @@ void Exness_AppendDealCsv(ulong deal)
    string side = (HistoryDealGetInteger(deal, DEAL_TYPE) == DEAL_TYPE_BUY) ? "BUY" : "SELL";
    string sym = HistoryDealGetString(deal, DEAL_SYMBOL);
    double vol = HistoryDealGetDouble(deal, DEAL_VOLUME);
-   bool write_header = !FileIsExist("raflay_exness_deals.csv");
-   int h = FileOpen("raflay_exness_deals.csv", FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI, ',');
-   if(h == INVALID_HANDLE)
-      return;
-   FileSeek(h, 0, SEEK_END);
-   if(write_header)
-      FileWrite(h, "deal_id", "symbol", "direction", "volume", "pnl", "result", "ts");
-   FileWrite(h, IntegerToString(deal), sym, side, DoubleToString(vol, 2),
-             DoubleToString(profit, 2), result, TimeToString(TimeGMT(), TIME_DATE|TIME_SECONDS));
-   FileClose(h);
+   string ts_str = TimeToString(TimeGMT(), TIME_DATE|TIME_SECONDS);
+   for(int pass = 0; pass < 2; pass++)
+   {
+      int flags = FILE_READ|FILE_WRITE|FILE_CSV|FILE_ANSI | ((pass == 1) ? FILE_COMMON : 0);
+      bool write_header = !FileIsExist("raflay_exness_deals.csv", (pass == 1) ? FILE_COMMON : 0);
+      int h = FileOpen("raflay_exness_deals.csv", flags, ',');
+      if(h == INVALID_HANDLE)
+         continue;
+      FileSeek(h, 0, SEEK_END);
+      if(write_header)
+         FileWrite(h, "deal_id", "symbol", "direction", "volume", "pnl", "result", "ts");
+      FileWrite(h, IntegerToString(deal), sym, side, DoubleToString(vol, 2),
+                DoubleToString(profit, 2), result, ts_str);
+      FileClose(h);
+   }
 }
 
 void OnTradeTransaction(const MqlTradeTransaction& trans,

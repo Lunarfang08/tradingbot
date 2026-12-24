@@ -17,7 +17,12 @@ ASSET = "BTC/USDT"
 
 def make_agent(tmp_path, **overrides):
     cfg = load_yaml("config/agents.yaml")
-    policy = {**cfg["price_move_demo"]["agent"], "min_profit_probability": 0, **overrides}
+    policy = {
+        **cfg["price_move_demo"]["agent"],
+        "min_profit_probability": 0,
+        "min_move_bps": {**cfg["price_move_demo"]["agent"]["min_move_bps"], "binance": 4},
+        **overrides,
+    }
     ledger = Ledger(tmp_path / "demo.db")
     agent = DemoTradeAgent("binance", policy, cfg["llm"], ledger, cost_rate=0.003)
     agent.review_available = MagicMock(return_value=True)

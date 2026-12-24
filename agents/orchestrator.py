@@ -196,26 +196,22 @@ class Desk:
             if demo_daily_loss is not None:
                 base_risk["daily_loss_limit_usd"] = demo_daily_loss
             base_risk["min_payout_percent"] = self.price_move_demo["min_payout_percent"]
-            # Exness follows the same careful desk as production floors (no spam fills).
-            # Quotex/Binance keep relaxed cooldowns for demo fill collection.
-            if platform == "exness":
-                risk_cfg = {
-                    **risk_cfg,
-                    "asset_cooldown_seconds": int(self.agents_cfg.get("asset_cooldown_seconds") or 240),
-                    "candle_edge_block_seconds": 0,
-                    "max_concurrent_trades": 1,
-                    "careful": dict(self.agents_cfg.get("careful") or {"enabled": True}),
-                    "risk": base_risk,
-                }
-            else:
-                risk_cfg = {
-                    **risk_cfg,
-                    "asset_cooldown_seconds": 0,
-                    "candle_edge_block_seconds": 0,
-                    "max_concurrent_trades": 2 if platform == "quotex" else 1,
-                    "careful": {"enabled": False},
-                    "risk": base_risk,
-                }
+            # Exness and Binance respect configured max_concurrent_trades and stay free of loss pauses.
+            plat_cfg_cur = (self.agents_cfg.get("platforms") or {}).get(platform) or {}
+            max_conc = int(
+                plat_cfg_cur.get("max_concurrent_trades")
+                or (3 if platform == "exness" else (2 if platform in {"quotex", "binance"} else 1))
+            )
+            risk_cfg = {
+                **risk_cfg,
+                "asset_cooldown_seconds": int(self.agents_cfg.get("asset_cooldown_seconds") or 60)
+                if platform == "exness"
+                else 0,
+                "candle_edge_block_seconds": 0,
+                "max_concurrent_trades": max_conc,
+                "careful": {"enabled": False},
+                "risk": base_risk,
+            }
         self.risk = RiskWarden(risk_cfg, self.shared, dry_run=dry_run)
         if replay_csv:
             # Replay is not wall-clock synced — don't block on candle edges
@@ -898,7 +894,153 @@ class Desk:
             self._demo_retry_after[asset] = monotonic() + 60
         return result
 
+    def _strategy_mode(self) -> str:
+        """Resolve active strategy mode for this platform (operator override > agents.yaml > price_move)."""
+        try:
+            from shared.desk_controls import read_operator_controls
+
+            op_modes = read_operator_controls().get("strategy_mode") or {}
+            if op_modes.get(self.platform):
+                return str(op_modes[self.platform]).strip().lower()
+        except Exception:  # noqa: BLE001
+            pass
+        plat_cfg = (self.agents_cfg.get("platforms") or {}).get(self.platform) or {}
+        if plat_cfg.get("strategy_mode"):
+            return str(plat_cfg["strategy_mode"]).strip().lower()
+        return "price_move"
+
+    def _step_trend_breakout(self, asset: str) -> dict[str, Any]:
+        """Donchian(20) Breakout + EMA(50/200) + ADX(14) strategy for Binance & Exness."""
+        from agents.trend_breakout import evaluate_trend_breakout
+
+        spot_long_only = self.platform == "binance"
+        plat_cfg = (self.agents_cfg.get("platforms") or {}).get(self.platform) or {}
+        tf = str(plat_cfg.get("timeframe") or self.platform_cfg.get("timeframe") or ("1h" if spot_long_only else "15m"))
+
+        df = None
+        source = "binance_feed"
+        if self.platform == "binance":
+            self._ensure_binance()
+            assert self.binance_feed is not None
+            df = self.binance_feed.get_ohlcv(asset, tf, limit=260)
+        elif self.platform == "exness":
+            from exness.agent_io import fetch_proxy_ohlcv
+
+            source = "exness_proxy_ohlcv"
+            df = fetch_proxy_ohlcv(asset, timeframe=tf, limit=260)
+
+        bd = evaluate_trend_breakout(df, allow_short=not spot_long_only)
+        min_conf = float(self.gate.min_confidence or self.base_min_confidence or 0.60)
+        context = {
+            "strategy": "trend_breakout",
+            "timeframe": tf,
+            "source": source,
+            "price": bd.price,
+            "adx": bd.adx,
+            "rsi": bd.rsi,
+            "atr_pct": bd.atr_pct,
+            "ema_fast": bd.ema_fast,
+            "ema_slow": bd.ema_slow,
+            "donchian_high": bd.donchian_high,
+            "donchian_low": bd.donchian_low,
+            **(bd.extras or {}),
+        }
+
+        if bd.side == "FLAT":
+            return {
+                "asset": asset,
+                "side": "FLAT",
+                "confidence": bd.confidence,
+                "approved": False,
+                "reason": bd.reason,
+                "regime": bd.regime,
+                "price": bd.price,
+                "agent": context,
+            }
+
+        side = Side.BUY if bd.side == "BUY" else Side.SELL
+        opens = self.ledger.list_open_trades(self.platform, exclude_dry_run=True)
+        held = next((row for row in opens if row.get("asset") == asset), None)
+        if held:
+            return {
+                "asset": asset,
+                "side": side.value,
+                "confidence": bd.confidence,
+                "approved": False,
+                "reason": "already_open",
+                "regime": bd.regime,
+                "price": bd.price,
+                "agent": context,
+            }
+        if monotonic() < self._demo_retry_after.get(asset, 0):
+            return {
+                "asset": asset,
+                "side": side.value,
+                "confidence": bd.confidence,
+                "approved": False,
+                "reason": "broker_retry_cooldown",
+                "regime": bd.regime,
+                "price": bd.price,
+                "agent": context,
+            }
+        if bd.confidence < min_conf:
+            return {
+                "asset": asset,
+                "side": side.value,
+                "confidence": bd.confidence,
+                "approved": False,
+                "reason": f"below_confidence_{bd.confidence:.2f}<{min_conf:.2f}",
+                "regime": bd.regime,
+                "price": bd.price,
+                "agent": context,
+            }
+
+        self.risk.set_open_count(len(opens))
+        verdict = self.risk.allow(asset, side)
+        if not verdict.allowed:
+            return {
+                "asset": asset,
+                "side": side.value,
+                "confidence": bd.confidence,
+                "approved": False,
+                "reason": verdict.reason,
+                "regime": bd.regime,
+                "price": bd.price,
+                "agent": context,
+            }
+
+        bar_time = str(bd.bar_time) if bd.bar_time is not None else pd.Timestamp.now(tz="UTC").isoformat()
+        decision = GateDecision(True, side, bd.confidence, bd.reason, regime=Regime.UNKNOWN, context=context)
+        decision_id = self.ledger.record_decision(
+            platform=self.platform,
+            asset=asset,
+            bar_time=bar_time,
+            side=side.value,
+            confidence=bd.confidence,
+            gate_action="approved",
+            gate_reason=bd.reason,
+            regime=bd.regime,
+            context=context,
+        )
+        result = {
+            "asset": asset,
+            "side": side.value,
+            "confidence": bd.confidence,
+            "approved": True,
+            "reason": bd.reason,
+            "regime": bd.regime,
+            "price": bd.price,
+            "decision_id": decision_id,
+            "agent": context,
+        }
+        result = self._submit_entry(asset, decision, bar_time, result)
+        if not result.get("executed"):
+            self._demo_retry_after[asset] = monotonic() + 60
+        return result
+
     def step_asset(self, asset: str) -> dict[str, Any]:
+        if self.platform in {"binance", "exness"} and not self.replay_csv and self._strategy_mode() == "trend_breakout":
+            return self._step_trend_breakout(asset)
         if self.price_move_demo:
             return self._step_price_move(asset)
         need = int(self.platform_cfg.get("loop", {}).get("min_candles", 60))
@@ -1294,7 +1436,17 @@ class Desk:
                     self.executor.platform_cfg = {
                         **desk_bn,
                         "exits": self.platform_cfg.get("exits", {}),
-                        "hold_minutes": int(desk_bn.get("hold_minutes", 45)),
+                        "hold_minutes": int(desk_bn.get("hold_minutes", 180)),
+                    }
+                elif self.platform == "exness":
+                    desk_ex = self.agents_cfg.get("platforms", {}).get("exness", {}) or {}
+                    self.executor.platform_cfg = {
+                        **desk_ex,
+                        "exits": self.platform_cfg.get("exits", {}),
+                        "hold_minutes": int(desk_ex.get("hold_minutes", 120)),
+                        "max_notional_usdt": float(desk_ex.get("max_lot") or 0.10),
+                        "min_notional_usdt": float(desk_ex.get("max_lot") or 0.10),
+                        "stake": float(desk_ex.get("max_lot") or 0.10),
                     }
 
                 if self.replay_csv:

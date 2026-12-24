@@ -1,11 +1,11 @@
-# Sentinel Desk — client handoff defaults: picky / capital-preserving (few high-quality trades)
-min_confidence: 0.80
-poll_seconds: 5  # faster polling = fresher entry after candle close (was 15)
+# Sentinel Desk — optimized defaults: trend_breakout for Binance/Exness, no loss lockouts
+min_confidence: 0.60
+poll_seconds: 10
 replay_poll_seconds: 3
 replay_step_bars: 2
-max_concurrent_trades: 1
-asset_cooldown_seconds: 240  # one setup at a time; no revenge spam
-candle_edge_block_seconds: 5
+max_concurrent_trades: 3
+asset_cooldown_seconds: 60  # short anti-spam only
+candle_edge_block_seconds: 0
 
 # Default demo agent on Binance and Quotex.
 price_move_demo:
@@ -15,14 +15,15 @@ price_move_demo:
   quotex_otc_assets: [GBPUSD_OTC, EURUSD_OTC]
   agent:
     # Promote each desk to reversal only after its forward paper comparison.
+    # For Binance & Exness, strategy_mode: trend_breakout uses Donchian(20)+EMA(50/200)+ADX(14).
     entry_mode: {quotex: price_move, binance: price_move, exness: price_move}
     # 0 = do not block cold-start desks (no history yet). Raise after ≥30 settled trades.
     min_profit_probability: 0
-    target_entries: 3  # reporting only — prefer quality over volume
-    daily_loss_limit_usd: 5
+    target_entries: 10  # reporting only
+    daily_loss_limit_usd: 0  # 0 = disabled (no next-day lockout after losses)
     lookback_seconds: 60
-    # Stronger excursion required before mean-reversion entry (safer, fewer fills).
-    min_move_bps: {binance: 8, quotex: 3, exness: 8}
+    # Binance round-trip taker fee is ~20 bps; keep threshold ABOVE fees.
+    min_move_bps: {binance: 28, quotex: 3, exness: 5}
     # OTC ticks are tiny; keep usable but not hair-trigger.
     min_move_bps_by_asset: {GBPUSD_OTC: 0.15, EURUSD_OTC: 0.15}
     advisory_review_assets: [GBPUSD_OTC, EURUSD_OTC]
@@ -74,9 +75,9 @@ stacking_capture:
   enabled: false  # Timestamp demo settlements for offline voter stacking on the council route.
 
 session:
-  # UTC hours: London + NY (best liquidity / payouts for FX binaries and majors)
-  allowed_hours_utc: [7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
-  block_outside_session: true
+  # UTC hours (disabled by default so timed 1h/4h/5h runs work anytime)
+  allowed_hours_utc: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23]
+  block_outside_session: false
 
 voters:
   rsi_ema_bb:
@@ -139,26 +140,26 @@ intel:                     # internet research through MCP tools; feeds the LLM 
 risk:
   min_payout_percent: 85
   enforce_min_payout: true
-  daily_loss_limit_usd: 5
-  # Live/demo day cap; walking replay uses replay_daily_trade_limit (below)
-  daily_trade_limit: 10  # quality over quantity
+  daily_loss_limit_usd: 0  # 0 = disabled (never stop trading till next day after 1-2 losses)
+  # High ceiling so timed 1h/4h/5h/24h runs never silently stop after 10 trades
+  daily_trade_limit: 200
   replay_daily_trade_limit: 500
   consecutive_loss_stop: 0  # disabled — losses must not stop the desk
   martingale_enabled: false
 
-# After a mistake: pause, cut stake, demand higher confidence; ease back on wins
+# Careful mode disabled so losses never pause trading or raise gates until next day
 careful:
-  enabled: true
-  conf_boost_per_loss: 0.05
-  max_conf_boost: 0.25
-  stake_cut_per_loss: 0.35
-  min_stake_mult: 0.25
-  cooldown_mult_per_loss: 1.0
-  pause_seconds_after_loss: 120
+  enabled: false
+  conf_boost_per_loss: 0.0
+  max_conf_boost: 0.0
+  stake_cut_per_loss: 0.0
+  min_stake_mult: 1.0
+  cooldown_mult_per_loss: 0.0
+  pause_seconds_after_loss: 0
   replay_pause_seconds_after_loss: 0
-  wins_to_ease: 2
-  ease_conf_step: 0.02
-  ease_stake_step: 0.25
+  wins_to_ease: 1
+  ease_conf_step: 0.0
+  ease_stake_step: 0.0
 
 learner:
   min_samples: 30
@@ -181,23 +182,28 @@ platforms:
     assets: [EURUSD, GBPUSD]
     expiry: 1m
     stake: 1.0
-    min_confidence: 0.80
+    min_confidence: 0.60
+    strategy_mode: price_move
   binance:
     pairs: [ETH/USDT, BTC/USDT]
-    timeframe: 15m
-    min_confidence: 0.80
+    timeframe: 1h
+    min_confidence: 0.60
+    strategy_mode: trend_breakout
     # Fixed small $12 demo notional for execution testing.
     risk_percent: 0.1
     min_notional_usdt: 12
     max_notional_usdt: 12
-    # Short maximum hold for bounded demo execution testing; TP/SL remain active.
-    hold_minutes: 10
+    # 3h hold so trades clear 20 bps round-trip fees instead of timing out flat in 10m
+    hold_minutes: 180
+    max_concurrent_trades: 2
   exness:
     assets: [BTCUSDm, EURUSDm, GBPUSDm, USDJPYm]
-    timeframe: 1m
-    min_confidence: 0.80
+    timeframe: 15m
+    min_confidence: 0.60
+    strategy_mode: trend_breakout
     risk_percent: 0.25
     max_lot: 0.10
-    hold_minutes: 30
+    hold_minutes: 120
+    max_concurrent_trades: 3
     # EA is executor only — Python agent approves every entry.
     entry_mode: agent

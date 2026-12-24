@@ -4,8 +4,8 @@ account_mode: demo
 integration: mt5_agent
 
 risk:
-  daily_loss_limit_usd: 5.0
-  daily_trade_limit: 10
+  daily_loss_limit_usd: 0.0
+  daily_trade_limit: 200
   consecutive_loss_stop: 0
 
 position:
@@ -13,13 +13,13 @@ position:
   max_lot: 0.10
 
 exits:
-  stop_loss_atr_mult: 1.5
-  take_profit_rr: 2.0
+  stop_loss_atr_mult: 1.8
+  take_profit_rr: 2.2
   # Used by paper comparison / demo agent (percent mirrors ATR RR defaults)
   stop_loss_percent: 1.5
-  take_profit_percent: 3.0
+  take_profit_percent: 3.5
 
 
 loop:
-  poll_seconds: 2
+  poll_seconds: 5
   min_candles: 1

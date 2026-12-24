@@ -81,17 +81,17 @@ class RiskManager:
             return RiskDecision(False, self.state.halt_reason)
 
         daily_trade_limit = self.risk_cfg.get("daily_trade_limit", 30)
-        if daily_trade_limit is not None and self.state.trades_today >= int(daily_trade_limit):
+        if daily_trade_limit is not None and int(daily_trade_limit) > 0 and self.state.trades_today >= int(daily_trade_limit):
             return RiskDecision(False, "daily_trade_limit")
 
-        # Fixed USD daily loss (Quotex) or percent (others)
+        # Fixed USD daily loss (0 or None = disabled, no next-day lockout)
         daily_loss_usd = self.risk_cfg.get("daily_loss_limit_usd")
-        if daily_loss_usd is not None and self.state.realized_pnl_today <= -abs(float(daily_loss_usd)):
+        if daily_loss_usd is not None and float(daily_loss_usd) > 0 and self.state.realized_pnl_today <= -abs(float(daily_loss_usd)):
             self.state.halt_reason = "daily_loss_limit"
             return RiskDecision(False, "daily_loss_limit")
 
         daily_loss_pct = self.risk_cfg.get("daily_loss_limit_percent")
-        if daily_loss_pct is not None and self.state.day_start_equity > 0:
+        if daily_loss_pct is not None and float(daily_loss_pct) > 0 and self.state.day_start_equity > 0:
             limit = self.state.day_start_equity * (float(daily_loss_pct) / 100.0)
             if self.state.realized_pnl_today <= -limit:
                 self.state.halt_reason = "daily_loss_limit"

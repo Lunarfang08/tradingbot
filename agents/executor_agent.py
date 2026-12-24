@@ -91,6 +91,8 @@ class ExecutorAgent:
         from exness.agent_io import write_entry_command
 
         move = decision.context.get("move_bps") if decision.context else None
+        hold_minutes = int(self.platform_cfg.get("hold_minutes") or 30)
+        expiry_at = (datetime.now(timezone.utc) + timedelta(minutes=hold_minutes)).isoformat()
         if self.dry_run:
             logger.info(
                 "DRY-RUN Exness %s %s conf=%.2f move=%s",
@@ -106,6 +108,7 @@ class ExecutorAgent:
                 float(self.platform_cfg.get("max_lot") or 0.1),
                 True,
                 "dry_run",
+                expiry_at=expiry_at,
                 entry_price=float((decision.context or {}).get("price") or 0) or None,
                 raw={"mode": "agent_command", "dry_run": True},
             )
@@ -119,7 +122,7 @@ class ExecutorAgent:
         )
         if not written:
             return ExecutedOrder(False, key, side, 0, False, "exness_command_write_failed")
-        logger.info("Exness agent approved %s %s → EA command (%s file(s))", asset, side, len(written))
+        logger.info("Exness agent approved %s %s -> EA command (%s file(s))", asset, side, len(written))
         return ExecutedOrder(
             True,
             key,
@@ -127,6 +130,7 @@ class ExecutorAgent:
             float(self.platform_cfg.get("max_lot") or 0.1),
             False,
             "agent_command_submitted",
+            expiry_at=expiry_at,
             entry_price=float((decision.context or {}).get("price") or 0) or None,
             raw={"mode": "agent_command", "files": written, "command_id": key},
         )

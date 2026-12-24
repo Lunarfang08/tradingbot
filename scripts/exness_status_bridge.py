@@ -32,6 +32,13 @@ from shared.emergency import EMERGENCY_FLAG, EXNESS_EMERGENCY_NAME, write_emerge
 from shared.ledger import Ledger
 from shared.runtime_status import write_status
 
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001
+        pass
+
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("exness_bridge")
 
@@ -85,7 +92,31 @@ def sync_emergency(files_dirs: list[Path]) -> None:
             logger.debug("emergency sync %s: %s", target, exc)
 
 
-def import_status(files_dirs: list[Path]) -> bool:
+def _norm_sym(symbol: str) -> str:
+    return str(symbol or "").replace("/", "").replace("_", "").upper().rstrip("M")
+
+
+def _read_ack_map(files_dirs: list[Path]) -> dict[str, dict[str, str]]:
+    out: dict[str, dict[str, str]] = {}
+    for d in files_dirs:
+        src = d / "raflay_agent_ack.ini"
+        if not src.exists():
+            continue
+        parsed: dict[str, str] = {}
+        try:
+            for line in src.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    parsed[k.strip()] = v.strip()
+        except OSError:
+            continue
+        cmd_id = parsed.get("id")
+        if cmd_id:
+            out[cmd_id] = parsed
+    return out
+
+
+def import_status(files_dirs: list[Path]) -> dict | bool:
     for d in files_dirs:
         src = d / "raflay_exness_status.json"
         if not src.exists():
@@ -98,8 +129,8 @@ def import_status(files_dirs: list[Path]) -> bool:
         raw.setdefault("platform", "exness")
         raw.setdefault("updated_at", datetime.now(timezone.utc).isoformat())
         write_status("exness", **{k: v for k, v in raw.items() if k != "platform"})
-        logger.info("exness status → runtime (%s)", raw.get("state"))
-        return True
+        logger.info("exness status -> runtime (%s)", raw.get("state"))
+        return raw
     # Stale-safe heartbeat when EA not writing yet
     write_status(
         "exness",
@@ -108,6 +139,123 @@ def import_status(files_dirs: list[Path]) -> bool:
         healthy=False,
     )
     return False
+
+
+def _match_close_open_for_deal(ledger: Ledger, symbol: str, result: str, pnl: float, deal_id: str) -> bool:
+    """If an open_trades row exists for this Exness symbol, close it so already_open never deadlocks."""
+    norm = _norm_sym(symbol)
+    if not norm:
+        return False
+    opens = ledger.list_open_trades("exness", exclude_dry_run=True)
+    matches = [r for r in opens if _norm_sym(r.get("asset") or "") == norm]
+    if not matches:
+        return False
+    matches.sort(key=lambda r: str(r.get("opened_at") or ""))
+    row = matches[0]
+    key = row["idempotency_key"]
+    ledger.update_trade_result(
+        key,
+        result if result in {"win", "loss", "flat", "invalid"} else "invalid",
+        float(pnl),
+        extra={"reconciled_by_deal": deal_id, "closed_via": "exness_bridge_deal"},
+    )
+    logger.info("exness closed open_trade %s via deal %s (%s pnl=%.2f)", key, deal_id, result, pnl)
+    return True
+
+
+def reconcile_open_trades(
+    files_dirs: list[Path],
+    ledger: Ledger,
+    status_raw: dict | None = None,
+    *,
+    flat_grace_seconds: float = 90.0,
+    max_stale_seconds: float = 1800.0,
+) -> int:
+    """Clear stuck/rejected Exness open_trades rows so already_open/max_concurrent never deadlock."""
+    opens = ledger.list_open_trades("exness", exclude_dry_run=True)
+    if not opens:
+        return 0
+    acks = _read_ack_map(files_dirs)
+    now = datetime.now(timezone.utc)
+    ea_symbol = _norm_sym((status_raw or {}).get("symbol") or "")
+    ea_open_count = None
+    ea_total_open = None
+    if isinstance(status_raw, dict):
+        if status_raw.get("open_count") is not None:
+            try:
+                ea_open_count = int(status_raw["open_count"])
+            except (TypeError, ValueError):
+                ea_open_count = None
+        if status_raw.get("total_open_count") is not None:
+            try:
+                ea_total_open = int(status_raw["total_open_count"])
+            except (TypeError, ValueError):
+                ea_total_open = None
+
+    cleared = 0
+    for row in opens:
+        key = str(row.get("idempotency_key") or "")
+        asset_norm = _norm_sym(row.get("asset") or "")
+        age_s = 0.0
+        opened_at = row.get("opened_at") or ""
+        if opened_at:
+            try:
+                dt = datetime.fromisoformat(str(opened_at).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                age_s = (now - dt).total_seconds()
+            except ValueError:
+                age_s = max_stale_seconds + 1
+
+        ack = acks.get(key)
+        if ack:
+            ack_res = str(ack.get("result") or "").lower()
+            if ack_res.startswith("rejected") or ack_res.startswith("ignored"):
+                ledger.update_trade_result(
+                    key,
+                    "invalid",
+                    0.0,
+                    extra={"closed_via": "ea_ack_rejected", "ack_result": ack_res},
+                )
+                logger.info("exness cleared rejected open_trade %s (%s)", key, ack_res)
+                cleared += 1
+                continue
+
+        ea_says_flat = (
+            (ea_total_open is not None and ea_total_open == 0)
+            or (ea_open_count is not None and ea_open_count == 0 and ea_symbol and ea_symbol == asset_norm)
+        )
+        if ea_says_flat and age_s >= flat_grace_seconds:
+            ledger.update_trade_result(
+                key,
+                "invalid",
+                0.0,
+                extra={"closed_via": "ea_flat_reconcile", "age_s": round(age_s, 1)},
+            )
+            logger.info("exness cleared flat ghost open_trade %s (age=%.0fs)", key, age_s)
+            cleared += 1
+            continue
+
+        expired = False
+        exp_raw = row.get("expiry_at") or ""
+        if exp_raw:
+            try:
+                exp_dt = datetime.fromisoformat(str(exp_raw).replace("Z", "+00:00"))
+                if exp_dt.tzinfo is None:
+                    exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+                expired = now >= exp_dt
+            except ValueError:
+                expired = False
+        if expired or (not exp_raw and age_s >= max_stale_seconds):
+            ledger.update_trade_result(
+                key,
+                "invalid",
+                0.0,
+                extra={"closed_via": "exness_stale_expiry", "age_s": round(age_s, 1)},
+            )
+            logger.info("exness expired stale open_trade %s (age=%.0fs)", key, age_s)
+            cleared += 1
+    return cleared
 
 
 def import_deals(files_dirs: list[Path], ledger: Ledger) -> int:
@@ -125,6 +273,7 @@ def import_deals(files_dirs: list[Path], ledger: Ledger) -> int:
                         continue
                     key = f"exness:deal:{deal_id}"
                     result = str(row.get("result") or "pending").lower()
+                    symbol = str(row.get("symbol") or row.get("asset") or "")
                     try:
                         pnl = float(row.get("pnl") or 0)
                     except ValueError:
@@ -135,7 +284,7 @@ def import_deals(files_dirs: list[Path], ledger: Ledger) -> int:
                         stake = 0.0
                     tid = ledger.record_trade(
                         platform="exness",
-                        asset=str(row.get("symbol") or row.get("asset") or ""),
+                        asset=symbol,
                         direction=str(row.get("direction") or row.get("side") or ""),
                         stake=stake,
                         result=result,
@@ -146,6 +295,7 @@ def import_deals(files_dirs: list[Path], ledger: Ledger) -> int:
                     )
                     if tid is not None:
                         n += 1
+                        _match_close_open_for_deal(ledger, symbol, result, pnl, deal_id)
         except Exception as exc:  # noqa: BLE001
             logger.warning("deals import %s: %s", src, exc)
     return n
@@ -175,10 +325,13 @@ def main() -> None:
             publish_exness_desk_controls(dirs)
         except Exception as exc:  # noqa: BLE001
             logger.debug("desk controls sync: %s", exc)
-        import_status(dirs)
+        status_raw = import_status(dirs)
         imported = import_deals(dirs, ledger)
         if imported:
             logger.info("imported %s exness deal(s)", imported)
+        cleared = reconcile_open_trades(dirs, ledger, status_raw if isinstance(status_raw, dict) else None)
+        if cleared:
+            logger.info("cleared %s stale/rejected exness open trade(s)", cleared)
 
     if args.once:
         tick()

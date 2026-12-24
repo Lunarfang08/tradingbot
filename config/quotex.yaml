@@ -42,8 +42,8 @@ risk:
   martingale_max_steps: 3
   martingale_multiplier: 2.0
   # Must match config/agents.yaml risk (desk SSOT) — startup asserts equality.
-  daily_loss_limit_usd: 5.0
-  daily_trade_limit: 10
+  daily_loss_limit_usd: 0.0
+  daily_trade_limit: 200
   consecutive_loss_stop: 0
 
 session:

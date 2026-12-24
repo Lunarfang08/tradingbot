@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from fastapi import FastAPI, HTTPException
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -16,11 +18,15 @@ if str(ROOT) not in sys.path:
 
 from shared.config_loader import load_env, load_shared
 from shared.desk_controls import (
+    apply_best_defaults,
     clear_emergency_stop,
     controls_snapshot,
+    enforce_service_timers,
     set_assets,
     set_min_confidence,
     set_move_threshold_bps,
+    set_service_duration,
+    set_strategy_mode,
     set_trading_enabled,
     start_service,
     stop_service,
@@ -32,6 +38,31 @@ SESSION_STARTED_AT = datetime.now(timezone.utc)
 app = FastAPI(title="RAFLAY Trading Dashboard", version="0.1.0")
 STATIC = Path(__file__).resolve().parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC)), name="static")
+
+
+def _timer_watcher_loop() -> None:
+    while True:
+        try:
+            enforce_service_timers()
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(5.0)
+
+
+@app.on_event("startup")
+def _start_timer_watcher() -> None:
+    t = threading.Thread(target=_timer_watcher_loop, name="service-timer-watcher", daemon=True)
+    t.start()
+
+
+class StartServiceBody(BaseModel):
+    duration_minutes: int | None = Field(default=None, ge=0, le=10080)
+
+
+class StrategyModeBody(BaseModel):
+    quotex: str | None = None
+    binance: str | None = None
+    exness: str | None = None
 
 
 class ThresholdBody(BaseModel):
@@ -164,10 +195,37 @@ def controls():
 
 
 @app.post("/api/controls/start/{service}")
-def controls_start(service: str):
-    result = start_service(service)
+def controls_start(service: str, body: StartServiceBody | None = Body(default=None)):
+    dur = body.duration_minutes if body is not None else None
+    result = start_service(service, duration_minutes=dur)
     if not result.get("ok"):
         raise HTTPException(status_code=400, detail=result.get("error") or "start failed")
+    return result
+
+
+@app.post("/api/controls/duration/{service}")
+def controls_duration(service: str, body: StartServiceBody):
+    result = set_service_duration(service, body.duration_minutes)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "duration update failed")
+    return result
+
+
+@app.post("/api/controls/strategy")
+def controls_strategy(body: StrategyModeBody):
+    if body.quotex is None and body.binance is None and body.exness is None:
+        raise HTTPException(status_code=400, detail="Provide quotex, binance, and/or exness strategy mode")
+    result = set_strategy_mode(quotex=body.quotex, binance=body.binance, exness=body.exness)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "strategy update failed")
+    return result
+
+
+@app.post("/api/controls/defaults")
+def controls_defaults():
+    result = apply_best_defaults()
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error") or "defaults update failed")
     return result
 
 

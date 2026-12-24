@@ -225,6 +225,47 @@ def fetch_proxy_quote(symbol: str) -> dict[str, Any] | None:
     }
 
 
+def fetch_proxy_ohlcv(symbol: str, timeframe: str = "15m", limit: int = 220):
+    """Fetch OHLCV candles from Binance public market data for Exness strategy evaluation."""
+    import pandas as pd
+
+    pair = proxy_pair(symbol)
+    if not pair:
+        return None
+    try:
+        ex = _binance()
+        if pair == "__BTC_CROSS_USDJPY__":
+            jpy_bars = ex.fetch_ohlcv("BTC/JPY", timeframe, limit=limit)
+            usd_bars = ex.fetch_ohlcv("BTC/USDT", timeframe, limit=limit)
+            if not jpy_bars or not usd_bars:
+                return None
+            dj = pd.DataFrame(jpy_bars, columns=["ts", "open", "high", "low", "close", "volume"]).set_index("ts")
+            du = pd.DataFrame(usd_bars, columns=["ts", "open", "high", "low", "close", "volume"]).set_index("ts")
+            idx = dj.index.intersection(du.index)
+            if len(idx) < 50:
+                return None
+            df = pd.DataFrame(
+                {
+                    "open": dj.loc[idx, "open"] / du.loc[idx, "open"],
+                    "high": dj.loc[idx, "high"] / du.loc[idx, "low"],
+                    "low": dj.loc[idx, "low"] / du.loc[idx, "high"],
+                    "close": dj.loc[idx, "close"] / du.loc[idx, "close"],
+                    "volume": du.loc[idx, "volume"],
+                },
+                index=pd.to_datetime(idx, unit="ms", utc=True),
+            )
+            return df.dropna()
+        rows = ex.fetch_ohlcv(pair, timeframe, limit=limit)
+        if not rows:
+            return None
+        df = pd.DataFrame(rows, columns=["ts", "open", "high", "low", "close", "volume"])
+        df["ts"] = pd.to_datetime(df["ts"], unit="ms", utc=True)
+        return df.set_index("ts")
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("exness proxy ohlcv failed %s -> %s: %s", symbol, pair, exc)
+        return None
+
+
 def read_live_quote(symbol: str, *, max_age_s: float = 20.0) -> dict[str, Any] | None:
     """EA tick first; Binance proxy fallback so the agent desk never starves for price."""
     tick = read_tick(symbol, max_age_s=max_age_s)
@@ -264,7 +305,9 @@ def write_entry_command(
         try:
             folder.mkdir(parents=True, exist_ok=True)
             path = folder / CMD_NAME
-            path.write_text(lines, encoding="utf-8")
+            tmp = folder / f"{CMD_NAME}.tmp"
+            tmp.write_text(lines, encoding="utf-8")
+            tmp.replace(path)
             written.append(str(path))
         except OSError:
             continue
@@ -279,6 +322,27 @@ def clear_entry_command() -> None:
                 path.unlink()
         except OSError:
             pass
+
+
+def read_acks() -> dict[str, dict[str, str]]:
+    """Return map of command_id -> parsed ack dict across all MT5 Files dirs."""
+    out: dict[str, dict[str, str]] = {}
+    for folder in discover_mt5_files_dirs():
+        path = folder / ACK_NAME
+        if not path.exists():
+            continue
+        parsed: dict[str, str] = {}
+        try:
+            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                if "=" in line:
+                    k, v = line.split("=", 1)
+                    parsed[k.strip()] = v.strip()
+        except OSError:
+            continue
+        cmd_id = parsed.get("id")
+        if cmd_id:
+            out[cmd_id] = parsed
+    return out
 
 
 def read_ack() -> dict[str, str]:

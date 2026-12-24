@@ -72,7 +72,8 @@ class DemoTradeAgent:
                         "reviews_today": state["reviews"], "behind_target": behind, "threshold_bps": round(threshold, 3),
                         "learned_samples": len(outcomes), "learned_losses_after_costs": losses})
         decision = GateDecision(False, side, 0.0, "agent_entry", context=context)
-        if state["pnl"] <= -self.cfg["daily_loss_limit_usd"]:
+        daily_loss_limit = float(self.cfg.get("daily_loss_limit_usd") or 0)
+        if daily_loss_limit > 0 and state["pnl"] <= -daily_loss_limit:
             decision.reason = "daily_loss_limit"
         elif context["move_bps"] is None:
             decision.reason = "waiting_price_window"
